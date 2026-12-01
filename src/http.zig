@@ -896,26 +896,22 @@ fn send(req: *std.http.Client.Request, payload: ?[]const u8) std.Io.Writer.Error
 
 fn writeError(connection: *std.http.Client.Connection) SendReceiveHeadError {
     const err = connection.stream_writer.err orelse return error.WriteFailed;
-    return if (isDeadSocket(err)) error.ConnectionResetByPeer else error.WriteFailed;
+    if (!canResend(err)) return error.WriteFailed;
+    log.info("sending the request failed ({s}); trying once more on a new connection", .{@errorName(err)});
+    return error.ConnectionResetByPeer;
 }
 
-/// A write error that says the socket is gone, not that anything is wrong
-/// with the request: the peer closed it (EPIPE) or reset it, or while it sat
-/// idle in the pool the OS gave up on it (ETIMEDOUT) or lost the route it
-/// used (a phone that slept, or changed networks). Nothing reached the
-/// server, so one try on a fresh connection is safe; if the network really
-/// is down, that connect says so.
-fn isDeadSocket(err: std.Io.net.Stream.Writer.Error) bool {
-    return switch (err) {
-        error.ConnectionResetByPeer,
-        error.SocketUnconnected,
-        error.ConnectionTimedOut,
-        error.NetworkUnreachable,
-        error.HostUnreachable,
-        error.NetworkDown,
-        => true,
-        else => false,
-    };
+/// Whether a socket write error means the request can go again on a new
+/// connection: any but a cancel. A send that failed never delivered the whole
+/// request, so the server can't have acted on it. On a pooled keep-alive socket
+/// the cause is nearly always the socket having died while idle, and how it
+/// died shows in many ways: the peer closed it (EPIPE) or reset it, the OS gave
+/// up on it (ETIMEDOUT) or lost its route (a phone that slept, or changed
+/// networks), and errnos std doesn't map arrive as `Unexpected`, such as the
+/// ECONNABORTED of a socket the OS destroyed (Linux's SOCK_DESTROY, as when a
+/// VPN reconnects). If the network really is down, the new connect says so.
+fn canResend(err: std.Io.net.Stream.Writer.Error) bool {
+    return err != error.Canceled;
 }
 
 fn readError(connection: *std.http.Client.Connection) SendReceiveHeadError {
@@ -1141,15 +1137,17 @@ test "addrConfigIo wraps only the lookup and is stable" {
     try std.testing.expect(wrapped.vtable.netLookup == addrConfigNetLookup);
 }
 
-test "isDeadSocket: a socket the peer or the network dropped, not a local fault" {
-    try std.testing.expect(isDeadSocket(error.ConnectionResetByPeer));
-    try std.testing.expect(isDeadSocket(error.SocketUnconnected));
-    try std.testing.expect(isDeadSocket(error.ConnectionTimedOut));
-    try std.testing.expect(isDeadSocket(error.NetworkUnreachable));
-    try std.testing.expect(isDeadSocket(error.HostUnreachable));
-    try std.testing.expect(isDeadSocket(error.NetworkDown));
-    try std.testing.expect(!isDeadSocket(error.SystemResources));
-    try std.testing.expect(!isDeadSocket(error.Canceled));
+test "canResend: any failed send but a cancel" {
+    try std.testing.expect(canResend(error.ConnectionResetByPeer));
+    try std.testing.expect(canResend(error.SocketUnconnected));
+    try std.testing.expect(canResend(error.ConnectionTimedOut));
+    try std.testing.expect(canResend(error.NetworkUnreachable));
+    try std.testing.expect(canResend(error.HostUnreachable));
+    try std.testing.expect(canResend(error.NetworkDown));
+    // An errno std doesn't map, such as ECONNABORTED for a socket the OS destroyed.
+    try std.testing.expect(canResend(error.Unexpected));
+    try std.testing.expect(canResend(error.SystemResources));
+    try std.testing.expect(!canResend(error.Canceled));
 }
 
 test "ErrorDetail.dupe outlives the original" {
