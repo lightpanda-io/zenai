@@ -895,10 +895,26 @@ fn send(req: *std.http.Client.Request, payload: ?[]const u8) std.Io.Writer.Error
 }
 
 fn writeError(connection: *std.http.Client.Connection) SendReceiveHeadError {
-    return switch (connection.stream_writer.err orelse return error.WriteFailed) {
-        // EPIPE: the peer already closed its end.
-        error.ConnectionResetByPeer, error.SocketUnconnected => error.ConnectionResetByPeer,
-        else => error.WriteFailed,
+    const err = connection.stream_writer.err orelse return error.WriteFailed;
+    return if (isDeadSocket(err)) error.ConnectionResetByPeer else error.WriteFailed;
+}
+
+/// A write error that says the socket is gone, not that anything is wrong
+/// with the request: the peer closed it (EPIPE) or reset it, or while it sat
+/// idle in the pool the OS gave up on it (ETIMEDOUT) or lost the route it
+/// used (a phone that slept, or changed networks). Nothing reached the
+/// server, so one try on a fresh connection is safe; if the network really
+/// is down, that connect says so.
+fn isDeadSocket(err: std.Io.net.Stream.Writer.Error) bool {
+    return switch (err) {
+        error.ConnectionResetByPeer,
+        error.SocketUnconnected,
+        error.ConnectionTimedOut,
+        error.NetworkUnreachable,
+        error.HostUnreachable,
+        error.NetworkDown,
+        => true,
+        else => false,
     };
 }
 
@@ -1123,6 +1139,17 @@ test "addrConfigIo wraps only the lookup and is stable" {
     try std.testing.expectEqual(addrConfigIo(io).vtable, wrapped.vtable);
     try std.testing.expectEqual(io.vtable.netConnectIp, wrapped.vtable.netConnectIp);
     try std.testing.expect(wrapped.vtable.netLookup == addrConfigNetLookup);
+}
+
+test "isDeadSocket: a socket the peer or the network dropped, not a local fault" {
+    try std.testing.expect(isDeadSocket(error.ConnectionResetByPeer));
+    try std.testing.expect(isDeadSocket(error.SocketUnconnected));
+    try std.testing.expect(isDeadSocket(error.ConnectionTimedOut));
+    try std.testing.expect(isDeadSocket(error.NetworkUnreachable));
+    try std.testing.expect(isDeadSocket(error.HostUnreachable));
+    try std.testing.expect(isDeadSocket(error.NetworkDown));
+    try std.testing.expect(!isDeadSocket(error.SystemResources));
+    try std.testing.expect(!isDeadSocket(error.Canceled));
 }
 
 test "ErrorDetail.dupe outlives the original" {
