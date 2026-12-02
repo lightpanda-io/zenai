@@ -87,6 +87,13 @@ pub const AskOptions = struct {
     model: ?[]const u8 = null,
 };
 
+/// Why an ask failed, beyond its error.
+pub const Failure = struct {
+    detail: http.ErrorDetail = .{},
+    /// The credentials' `capture_headers` from an API's error response.
+    headers: http.CapturedHeaders = .{},
+};
+
 /// An idle client and copies of what it borrows.
 const Pooled = struct {
     client: union(Provider) {
@@ -96,11 +103,13 @@ const Pooled = struct {
     api_key: []const u8,
     base_url: ?[]const u8,
     extra_headers: []const std.http.Header,
+    capture_headers: []const []const u8,
 
     fn matches(self: Pooled, credentials: Credentials) bool {
         if (std.meta.activeTag(self.client) != credentials.provider) return false;
         if (!std.mem.eql(u8, self.api_key, credentials.api_key)) return false;
-        if (self.extra_headers.ptr != credentials.extra_headers.ptr or self.extra_headers.len != credentials.extra_headers.len) return false;
+        if (!sameSlice(self.extra_headers, credentials.extra_headers)) return false;
+        if (!sameSlice(self.capture_headers, credentials.capture_headers)) return false;
         const a = self.base_url orelse return credentials.base_url == null;
         const b = credentials.base_url orelse return false;
         return std.mem.eql(u8, a, b);
@@ -115,7 +124,14 @@ pub const Credentials = struct {
     /// Sent with every ask on these credentials only. Borrowed: it must
     /// outlive the pool.
     extra_headers: []const std.http.Header = &.{},
+    /// Response headers an ask keeps in `Failure.headers`. Borrowed, like
+    /// `extra_headers`.
+    capture_headers: []const []const u8 = &.{},
 };
+
+fn sameSlice(a: anytype, b: @TypeOf(a)) bool {
+    return a.ptr == b.ptr and a.len == b.len;
+}
 
 pub const CredentialsError = error{
     MissingApiKey,
@@ -166,8 +182,9 @@ pub fn deinit(self: *Pool) void {
 }
 
 /// One ask, on a client of its own. On `error.ApiError`, `failure` carries the
-/// API's own message, duped into `arena` so it outlives the client going back
-/// in the pool; on `error.InputBlocked`, the reason the input was blocked.
+/// API's own message and captured headers, duped into `arena` so they outlive
+/// the client going back in the pool; on `error.InputBlocked`, the reason the
+/// input was blocked.
 ///
 /// Caller owns the returned `Response` and must call `deinit()`.
 pub fn ask(
@@ -176,7 +193,7 @@ pub fn ask(
     state: types.Content,
     questions: types.Questions,
     options: AskOptions,
-    failure: *http.ErrorDetail,
+    failure: *Failure,
 ) !types.Response {
     const pooled = try self.take();
     defer self.put(pooled);
@@ -186,7 +203,7 @@ pub fn ask(
             const model = options.model orelse Provider.typesafe.defaultModel();
             const request = try typesafe_adapter.toTypesafe(arena, state, questions);
             var response = client.ask(request.state, request.questions, .{ .model = model }) catch |err| {
-                if (err == error.ApiError) failure.* = try client.transport.last_error.dupe(arena);
+                if (err == error.ApiError) try failed(arena, &client.transport, failure);
                 return err;
             };
             errdefer response.deinit();
@@ -196,13 +213,20 @@ pub fn ask(
             const model = options.model orelse Provider.gemini.defaultModel();
             const request = try gemini_adapter.toGemini(arena, state, questions);
             var response = client.createDecision(model, request.input, request.questions) catch |err| {
-                if (err == error.ApiError) failure.* = try client.transport.last_error.dupe(arena);
+                if (err == error.ApiError) try failed(arena, &client.transport, failure);
                 return err;
             };
             errdefer response.deinit();
-            return gemini_adapter.fromGemini(arena, &response, model, failure);
+            return gemini_adapter.fromGemini(arena, &response, model, &failure.detail);
         },
     }
+}
+
+fn failed(arena: std.mem.Allocator, transport: *const http.Transport, failure: *Failure) !void {
+    failure.* = .{
+        .detail = try transport.last_error.dupe(arena),
+        .headers = try transport.last_headers.dupe(arena),
+    };
 }
 
 fn take(self: *Pool) !Pooled {
@@ -226,6 +250,7 @@ fn take(self: *Pool) !Pooled {
         .api_key = key_copy,
         .base_url = url_copy,
         .extra_headers = credentials.extra_headers,
+        .capture_headers = credentials.capture_headers,
         .client = switch (credentials.provider) {
             .gemini => .{ .gemini = try self.create(GeminiClient, key_copy, .{
                 .base_url = url_copy,
@@ -233,6 +258,7 @@ fn take(self: *Pool) !Pooled {
                 .request_timeout_ms = self.options.request_timeout_ms,
                 .http_client = self.options.http_client,
                 .extra_headers = credentials.extra_headers,
+                .capture_headers = credentials.capture_headers,
             }) },
             .typesafe => .{ .typesafe = try self.create(TypesafeClient, key_copy, .{
                 .base_url = url_copy orelse TypesafeClient.default_base_url,
@@ -240,6 +266,7 @@ fn take(self: *Pool) !Pooled {
                 .request_timeout_ms = self.options.request_timeout_ms,
                 .http_client = self.options.http_client,
                 .extra_headers = credentials.extra_headers,
+                .capture_headers = credentials.capture_headers,
             }) },
         },
     };

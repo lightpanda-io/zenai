@@ -685,12 +685,12 @@ defer pool.deinit();
 const questions: zenai.decisions.Questions = .init(&.{
     .{ .key = "is_complaint", .value = .noulText("Is the customer complaining?") },
 });
-var failure: zenai.http.ErrorDetail = .{};
+var failure: zenai.decisions.Pool.Failure = .{};
 var response = try pool.ask(arena, .{ .text = "The pizza arrived cold." }, questions, .{}, &failure);
 defer response.deinit();
 ```
 
-`TYPESAFE_API_KEY` answers by default. Gemini (`GOOGLE_API_KEY`/`GEMINI_API_KEY`, not on Vertex) is only asked when the provider variable says `gemini`: a Google key is set for many other reasons, so having one is no consent to send content to a decision model. `envHint(name)` spells out what to set for a missing-key message. `GOOGLE_GEMINI_BASE_URL` and `TYPESAFE_BASE_URL` point either one elsewhere. A Gemini input blocked by safety filters fails with `error.InputBlocked`, with the reason in `failure`.
+`TYPESAFE_API_KEY` answers by default. Gemini (`GOOGLE_API_KEY`/`GEMINI_API_KEY`, not on Vertex) is only asked when the provider variable says `gemini`: a Google key is set for many other reasons, so having one is no consent to send content to a decision model. `envHint(name)` spells out what to set for a missing-key message. `GOOGLE_GEMINI_BASE_URL` and `TYPESAFE_BASE_URL` point either one elsewhere. A Gemini input blocked by safety filters fails with `error.InputBlocked`, with the reason in `failure.detail`; an API error fills `failure.detail` and the credentials' `capture_headers` in `failure.headers`.
 
 ## Features
 

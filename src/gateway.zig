@@ -115,6 +115,7 @@ pub const Gateway = struct {
             .api_key = self.key,
             .base_url = try self.routeUrl(arena, route),
             .extra_headers = self.extra_headers,
+            .capture_headers = self.capture_headers,
         };
     }
 
@@ -178,13 +179,14 @@ test "Gateway.endpoint: the route's protocol at the gateway's URL, serving only 
     }
 }
 
-test "Gateway.decisionCredentials: decision providers only" {
+test "Gateway.decisionCredentials: decision providers only, keeping the gateway's error headers" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const c = try test_gateway.decisionCredentials(arena.allocator(), .{ .protocol = "typesafe", .path = "/typesafe" });
     try testing.expectEqual(Pool.Provider.typesafe, c.provider);
     try testing.expectEqualStrings("https://gw/typesafe", c.base_url.?);
     try testing.expectEqualStrings("tok", c.api_key);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"x-gw-error"}), c.capture_headers);
     try testing.expectError(error.UnsupportedProtocol, test_gateway.decisionCredentials(arena.allocator(), .{ .protocol = "anthropic", .path = "/a" }));
 }
 
