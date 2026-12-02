@@ -45,6 +45,9 @@ pub const ConfigOptions = struct {
     request_timeout_ms: u32 = 10_000,
     /// One attempt by default: the cache is the fallback.
     retry_policy: retry.RetryPolicy = .disabled,
+    /// Borrowed, so the connection to the gateway stays pooled for the
+    /// endpoints' clients; see `http.Transport.Options.http_client`.
+    http_client: ?*std.http.Client = null,
 };
 
 pub const Gateway = struct {
@@ -131,6 +134,7 @@ pub const Gateway = struct {
             .retry_policy = options.retry_policy,
             .extra_headers = self.extra_headers,
             .log_tag = "gateway",
+            .http_client = options.http_client,
         });
         defer transport.deinit();
         var bearer: http.BearerAuth = .{};

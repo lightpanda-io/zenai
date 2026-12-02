@@ -2,13 +2,13 @@
 //! puts it back, so concurrent asks each get their own and keep its connection
 //! warm.
 //!
-//! Which provider answers is read from the environment on every ask, and so
-//! are its credentials, unless `setCredentials` overrides them. TypeSafe
+//! Which provider answers is read on every ask, and so are its credentials:
+//! from `Options.source` when it has some, else from the environment. TypeSafe
 //! answers unless the provider variable names Gemini: a Google key is set for many other reasons, so it is no consent to
 //! send content to a decision model. A client borrows its API key and base
-//! URL rather than copying them, and the environment they came from can
-//! change under it, so the pool keeps its own copies and retires any client
-//! that no longer matches.
+//! URL rather than copying them, and what they came from can change under it,
+//! so the pool keeps its own copies and retires any client that no longer
+//! matches.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -32,8 +32,6 @@ allocator: std.mem.Allocator,
 /// restart.
 environ: *const fn () std.process.Environ,
 options: Options,
-/// Set by `setCredentials`; owns `api_key` and `base_url`.
-override: ?Credentials = null,
 idle: std.ArrayList(Pooled) = .empty,
 mutex: std.Io.Mutex = .init,
 
@@ -71,6 +69,17 @@ pub const Options = struct {
     /// A variable naming the provider to use, "gemini" or "typesafe". Unset
     /// (or null), TypeSafe answers: Gemini is only ever asked when named here.
     provider_env_var_name: ?[]const u8 = null,
+    source: ?Source = null,
+};
+
+/// Credentials that win over the environment, e.g. a gateway's, which the
+/// caller may only load on the first ask.
+pub const Source = struct {
+    context: *anyopaque,
+    /// Null falls back to the environment. Called under the pool's mutex on
+    /// every ask that takes a client; `api_key` and `base_url` need only last
+    /// until it returns.
+    credentials: *const fn (context: *anyopaque) std.mem.Allocator.Error!?Credentials,
 };
 
 pub const AskOptions = struct {
@@ -154,29 +163,6 @@ pub fn deinit(self: *Pool) void {
     defer self.mutex.unlock(self.io);
     for (self.idle.items) |pooled| self.destroy(pooled);
     self.idle.deinit(self.allocator);
-    self.freeOverride();
-}
-
-/// Use `credentials` for every ask instead of the environment, or go back to
-/// the environment with null. Copies `api_key` and `base_url`.
-pub fn setCredentials(self: *Pool, credentials: ?Credentials) std.mem.Allocator.Error!void {
-    var copy = credentials;
-    if (copy) |*c| {
-        c.api_key = try self.allocator.dupe(u8, c.api_key);
-        errdefer self.allocator.free(c.api_key);
-        if (c.base_url) |url| c.base_url = try self.allocator.dupe(u8, url);
-    }
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    self.freeOverride();
-    self.override = copy;
-}
-
-fn freeOverride(self: *Pool) void {
-    const c = self.override orelse return;
-    self.allocator.free(c.api_key);
-    if (c.base_url) |url| self.allocator.free(url);
-    self.override = null;
 }
 
 /// One ask, on a client of its own. On `error.ApiError`, `failure` carries the
@@ -220,10 +206,10 @@ pub fn ask(
 }
 
 fn take(self: *Pool) !Pooled {
-    // Held throughout: `setCredentials` frees the override it replaces.
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    const credentials = self.override orelse
+    const sourced = if (self.options.source) |s| try s.credentials(s.context) else null;
+    const credentials = sourced orelse
         try envCredentials(self.environ(), self.options.provider_env_var_name);
 
     while (self.idle.pop()) |pooled| {
@@ -413,41 +399,62 @@ test "decisions.Pool: no key is an error, not a client that cannot ask" {
     try std.testing.expectError(error.MissingApiKey, pool.take());
 }
 
-test "decisions.Pool: set credentials win over the environment until cleared" {
+/// Hands out `credentials`, or nothing; counts the calls.
+const TestSource = struct {
+    credentials: ?Credentials = null,
+    key_buf: [16]u8 = undefined,
+    calls: usize = 0,
+
+    fn source(self: *TestSource) Source {
+        return .{ .context = self, .credentials = get };
+    }
+
+    fn get(context: *anyopaque) std.mem.Allocator.Error!?Credentials {
+        const self: *TestSource = @ptrCast(@alignCast(context));
+        self.calls += 1;
+        return self.credentials;
+    }
+};
+
+test "decisions.Pool: sourced credentials win over the environment, read on every ask" {
     if (comptime !can_fake_environ) return error.SkipZigTest;
 
-    var pool: Pool = .init(std.testing.io, std.testing.allocator, firstKey, .{});
+    var src: TestSource = .{};
+    var pool: Pool = .init(std.testing.io, std.testing.allocator, firstKey, .{ .source = src.source() });
     defer pool.deinit();
 
-    var key_buf = "gateway-token".*;
-    try pool.setCredentials(.{ .provider = .typesafe, .api_key = &key_buf, .base_url = "http://127.0.0.1:9999/typesafe" });
-    // Copied: the caller's buffer can change.
-    key_buf[0] = 'X';
+    const key = "gateway-token";
+    @memcpy(src.key_buf[0..key.len], key);
+    src.credentials = .{ .provider = .typesafe, .api_key = src.key_buf[0..key.len], .base_url = "http://127.0.0.1:9999/typesafe" };
     const gateway = try pool.take();
+    // Copied: the source's buffer can change once it has returned.
+    src.key_buf[0] = 'X';
     try std.testing.expectEqualStrings("gateway-token", gateway.client.typesafe.api_key);
     try std.testing.expectEqualStrings("http://127.0.0.1:9999/typesafe", gateway.client.typesafe.base_url);
     pool.put(gateway);
 
-    try pool.setCredentials(null);
+    src.credentials = null;
     const own = try pool.take();
     try std.testing.expectEqualStrings("first-key", own.client.typesafe.api_key);
     try std.testing.expectEqualStrings(TypesafeClient.default_base_url, own.client.typesafe.base_url);
     pool.put(own);
     try std.testing.expectEqual(1, pool.idle.items.len);
+    try std.testing.expectEqual(2, src.calls);
 }
 
 test "decisions.Pool: extra headers go only with the credentials that carry them" {
-    var pool: Pool = .init(std.testing.io, std.testing.allocator, noKey, .{});
+    var src: TestSource = .{};
+    var pool: Pool = .init(std.testing.io, std.testing.allocator, noKey, .{ .source = src.source() });
     defer pool.deinit();
 
     const extra = [_]std.http.Header{.{ .name = "X-Client-Version", .value = "1.0" }};
-    try pool.setCredentials(.{ .provider = .typesafe, .api_key = "tok", .base_url = null, .extra_headers = &extra });
+    src.credentials = .{ .provider = .typesafe, .api_key = "tok", .base_url = null, .extra_headers = &extra };
     const with = try pool.take();
     try std.testing.expectEqualSlices(std.http.Header, &extra, with.client.typesafe.transport.extra_headers);
     pool.put(with);
 
     // Same key without the headers: the idle client is retired, not reused.
-    try pool.setCredentials(.{ .provider = .typesafe, .api_key = "tok", .base_url = null });
+    src.credentials = .{ .provider = .typesafe, .api_key = "tok", .base_url = null };
     const without = try pool.take();
     try std.testing.expectEqual(0, without.client.typesafe.transport.extra_headers.len);
     pool.put(without);

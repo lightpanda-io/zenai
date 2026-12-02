@@ -129,8 +129,10 @@ const config = try gw.config(Config, io, arena, .{
 });
 const ai = try zenai.provider.Client.init(io, allocator, try gw.endpoint(arena, config.agent), .{});
 defer ai.deinit(allocator);
-try pool.setCredentials(try gw.decisionCredentials(arena, config.decisions));
+const decisions = try gw.decisionCredentials(arena, config.decisions);
 ```
+
+A `decisions.Pool` takes such credentials through `Options.source`, a callback it calls on every ask and that wins over the environment when it returns some. The callback can load the gateway's config on its first call, so a process that never asks never reaches the gateway.
 
 `endpoint` and `decisionCredentials` fail with `error.UnsupportedProtocol` for a protocol zenai can't speak at another URL, so an older client can tell the user to update before the first request. A route with a `model` serves only that model, which `listChatModelIds` then returns. The cache is keyed by the config URL and the gateway's `extra_headers`, so a client that sends its version there refetches after an upgrade.
 
