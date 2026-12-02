@@ -128,6 +128,89 @@ pub const BearerAuth = struct {
     }
 };
 
+pub const ProbeError = error{
+    ConnectTimeout,
+    /// Every address refused the connection or was unreachable.
+    ConnectionRefused,
+    SystemResources,
+} || std.Io.net.HostName.LookupError;
+
+/// Opens and closes a TCP connection to `host:port`, failing after
+/// `timeout_ms`. std's connect has no deadline (`ConnectTcpOptions.timeout`
+/// panics as unimplemented), so a host that drops SYNs holds a request for
+/// the kernel's SYN retries, ~2 min on Linux. The DNS lookup is not bounded.
+/// Always succeeds on Windows.
+pub fn probeConnect(io: std.Io, host: std.Io.net.HostName, port: u16, timeout_ms: u32) ProbeError!void {
+    if (comptime builtin.os.tag == .windows) return;
+    var results: [32]std.Io.net.HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&results);
+    try host.lookup(addrConfigIo(io), &queue, .{ .port = port });
+
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake });
+    var timed_out = false;
+    while (queue.getOne(io)) |result| switch (result) {
+        .canonical_name => {},
+        .address => |address| {
+            const left = std.Io.Clock.Timestamp.now(io, .awake).durationTo(deadline).raw.toMilliseconds();
+            if (left <= 0) return error.ConnectTimeout;
+            connectWithin(address, @intCast(@min(left, std.math.maxInt(i32)))) catch |err| switch (err) {
+                error.ConnectTimeout => {
+                    timed_out = true;
+                    continue;
+                },
+                error.ConnectionRefused => continue,
+                error.SystemResources => |e| return e,
+            };
+            return;
+        },
+    } else |err| switch (err) {
+        error.Canceled => |e| return e,
+        error.Closed => {},
+    }
+    return if (timed_out) error.ConnectTimeout else error.ConnectionRefused;
+}
+
+fn connectWithin(address: std.Io.net.IpAddress, timeout_ms: i32) error{ ConnectTimeout, ConnectionRefused, SystemResources }!void {
+    const posix = std.posix;
+    const family: u32 = switch (address) {
+        .ip4 => posix.AF.INET,
+        .ip6 => posix.AF.INET6,
+    };
+    const nonblock_flags = if (@hasDecl(posix.SOCK, "NONBLOCK")) posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC else 0;
+    const rc = posix.system.socket(family, posix.SOCK.STREAM | nonblock_flags, 0);
+    if (posix.errno(rc) != .SUCCESS) return error.SystemResources;
+    const fd: posix.fd_t = @intCast(rc);
+    defer _ = posix.system.close(fd);
+    if (nonblock_flags == 0) {
+        if (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, @as(u32, @bitCast(posix.O{ .NONBLOCK = true })))) != .SUCCESS) return error.SystemResources;
+    }
+
+    var in: posix.sockaddr.in = undefined;
+    var in6: posix.sockaddr.in6 = undefined;
+    const sa: *const posix.sockaddr, const len: posix.socklen_t = switch (address) {
+        .ip4 => |a| blk: {
+            in = .{ .port = std.mem.nativeToBig(u16, a.port), .addr = @bitCast(a.bytes) };
+            break :blk .{ @ptrCast(&in), @sizeOf(posix.sockaddr.in) };
+        },
+        .ip6 => |a| blk: {
+            in6 = .{ .port = std.mem.nativeToBig(u16, a.port), .flowinfo = a.flow, .addr = a.bytes, .scope_id = a.interface.index };
+            break :blk .{ @ptrCast(&in6), @sizeOf(posix.sockaddr.in6) };
+        },
+    };
+    switch (posix.errno(posix.system.connect(fd, sa, len))) {
+        .SUCCESS => return,
+        .INPROGRESS, .INTR => {},
+        else => return error.ConnectionRefused,
+    }
+    var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+    const ready = posix.poll(&fds, timeout_ms) catch return error.SystemResources;
+    if (ready == 0) return error.ConnectTimeout;
+    var so_error: i32 = 0;
+    var so_len: posix.socklen_t = @sizeOf(i32);
+    if (posix.errno(posix.system.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, @ptrCast(&so_error), &so_len)) != .SUCCESS or so_error != 0)
+        return error.ConnectionRefused;
+}
+
 /// A `std.http.Client` set up the way a `Transport` makes its own: DNS
 /// lookups go through `addrConfigIo`. Use it to build a client to share
 /// through `Transport.Options.http_client`. The caller owns it and calls
@@ -1629,4 +1712,25 @@ test "a fired interrupt aborts a call instead of retrying it" {
         return error.TestUnexpectedResult;
     } else |err| try std.testing.expect(err != error.Timeout);
     try std.testing.expect(t.transport.interrupted());
+}
+
+test "probeConnect: a listening port, a closed one, and a blackhole" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const localhost: std.Io.net.HostName = try .init("127.0.0.1");
+
+    const loopback: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
+    var server = try loopback.listen(io, .{});
+    const port = server.socket.address.getPort();
+    try probeConnect(io, localhost, port, 1000);
+    server.deinit(io);
+    try std.testing.expectError(error.ConnectionRefused, probeConnect(io, localhost, port, 1000));
+
+    // Unrouted on most networks: SYNs vanish, or fail at once with no route.
+    const start: std.Io.Clock.Timestamp = .now(io, .awake);
+    probeConnect(io, try .init("10.255.255.1"), 80, 200) catch |err| switch (err) {
+        error.ConnectTimeout, error.ConnectionRefused => {},
+        else => return err,
+    };
+    try std.testing.expect(start.durationTo(.now(io, .awake)).raw.toMilliseconds() < 2000);
 }
