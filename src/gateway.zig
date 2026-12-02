@@ -40,6 +40,8 @@ pub const ConfigOptions = struct {
     cache_path: ?[]const u8 = null,
     /// How long a cached copy is used without asking the gateway.
     ttl_ms: i64 = 6 * std.time.ms_per_hour,
+    /// `request_timeout_ms` doesn't cover the connect; see `http.probeConnect`.
+    connect_timeout_ms: u32 = 3_000,
     request_timeout_ms: u32 = 10_000,
     /// One attempt by default: the cache is the fallback.
     retry_policy: retry.RetryPolicy = .disabled,
@@ -118,6 +120,12 @@ pub const Gateway = struct {
     }
 
     fn fetch(self: Gateway, comptime T: type, io: std.Io, arena: std.mem.Allocator, url: []const u8, options: ConfigOptions) !T {
+        const uri = try std.Uri.parse(url);
+        var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+        const host = try std.Io.net.HostName.fromUri(uri, &host_buf);
+        const port = uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) @as(u16, 443) else 80;
+        try http.probeConnect(io, host, port, options.connect_timeout_ms);
+
         var transport: http.Transport = .init(io, arena, .{
             .request_timeout_ms = options.request_timeout_ms,
             .retry_policy = options.retry_policy,
