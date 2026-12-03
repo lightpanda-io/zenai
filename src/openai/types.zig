@@ -287,7 +287,8 @@ pub const ChatCompletionRequest = struct {
     reasoning_effort: ?ReasoningEffort = null,
     /// Response format specification.
     response_format: ?ResponseFormat = null,
-    /// Number of completions to generate.
+    /// Number of completions to generate. Leave null for one: newer models
+    /// reject an explicit `n`, even 1.
     n: ?i32 = null,
     /// Whether to return log probabilities.
     logprobs: ?bool = null,

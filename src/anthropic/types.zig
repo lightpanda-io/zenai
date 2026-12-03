@@ -172,7 +172,8 @@ pub const MessageRequest = struct {
     /// Output-level controls.
     output_config: ?OutputConfig = null,
     /// Inference speed mode: "standard" or "fast" (high output tokens per
-    /// second). Some models require the `fast-mode-2026-02-01` beta header.
+    /// second). Some models require the `fast-mode-2026-02-01` beta header
+    /// when `speed` is "fast".
     speed: ?[]const u8 = null,
     /// Request metadata.
     metadata: ?Metadata = null,

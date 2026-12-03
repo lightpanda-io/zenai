@@ -376,6 +376,9 @@ pub const ToolCall = struct {
     toolType: ?ToolType = null,
     /// The tool call arguments.
     args: ?std.json.Value = null,
+    /// The name of the tool that was called. Gemini Developer API only:
+    /// Vertex AI rejects it.
+    toolName: ?[]const u8 = null,
 };
 
 /// The output from a server-side `ToolCall` execution.
@@ -1240,6 +1243,22 @@ test "GenerateContentResponse parses function call" {
     defer parsed.deinit();
     const fc = parsed.value.candidates.?[0].content.?.parts[0].functionCall.?;
     try std.testing.expectEqualStrings("get_weather", fc.name.?);
+}
+
+test "GenerateContentResponse parses server-side tool call" {
+    const json =
+        \\{"candidates":[{"content":{"role":"model","parts":[{"toolCall":{"id":"t1","toolType":"GOOGLE_SEARCH_WEB","toolName":"google_search","args":{"query":"zig"}}}]},"finishReason":"STOP"}]}
+    ;
+    const parsed = try std.json.parseFromSlice(
+        GenerateContentResponse,
+        std.testing.allocator,
+        json,
+        .{ .ignore_unknown_fields = true },
+    );
+    defer parsed.deinit();
+    const tc = parsed.value.candidates.?[0].content.?.parts[0].toolCall.?;
+    try std.testing.expectEqualStrings("google_search", tc.toolName.?);
+    try std.testing.expect(tc.toolType.? == .GOOGLE_SEARCH_WEB);
 }
 
 test "GenerateContentResponse parses content without parts" {
