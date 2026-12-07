@@ -633,7 +633,8 @@ pub const Transport = struct {
                 return .{ .value = parsed.value, .json_buf = response_buf, .parsed = parsed };
             }
 
-            if (retry.isRetryableStatus(status_code) and attempt + 1 < policy.max_attempts) {
+            const retryable = hints.should_retry orelse retry.isRetryableStatus(status_code);
+            if (retryable and attempt + 1 < policy.max_attempts) {
                 retry.sleepBackoffHinted(client.io, attempt, policy, hints.retry_after_ms);
                 continue;
             }
@@ -787,15 +788,29 @@ fn retryAfterFromHead(head: std.http.Client.Response.Head) ?u32 {
     return seconds_hint;
 }
 
+/// The server's `X-Should-Retry` verdict, as the official Anthropic and
+/// OpenAI SDKs read it: `true` retries any failed status, `false` none.
+fn shouldRetryFromHead(head: std.http.Client.Response.Head) ?bool {
+    var it = head.iterateHeaders();
+    while (it.next()) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "x-should-retry")) continue;
+        if (std.mem.eql(u8, h.value, "true")) return true;
+        if (std.mem.eql(u8, h.value, "false")) return false;
+    }
+    return null;
+}
+
 /// Read from a response head before its body, while its bytes are valid.
 const HeadHints = struct {
     retry_after_ms: ?u32 = null,
+    should_retry: ?bool = null,
     /// Headers to copy into `captured`; empty copies nothing.
     names: []const []const u8 = &.{},
     captured: CapturedHeaders = .{},
 
     fn read(self: *HeadHints, allocator: std.mem.Allocator, head: std.http.Client.Response.Head) std.mem.Allocator.Error!void {
         self.retry_after_ms = retryAfterFromHead(head);
+        self.should_retry = shouldRetryFromHead(head);
         if (self.names.len == 0) return;
         const captured: CapturedHeaders = try .fromHead(allocator, self.names, head);
         self.captured.deinit(allocator);
@@ -1398,6 +1413,10 @@ const Serve = enum {
     respond_deprecated,
     /// Answer one request with 403, a JSON error and `X-Gateway-Error`.
     reject_with_gateway_error,
+    /// Answer one request with 429 and `X-Should-Retry: false`, then close.
+    refuse_final,
+    /// Answer 400 with `X-Should-Retry: true`, then 200, on one connection.
+    refuse_then_ok,
 };
 
 /// `{"ok":true}\n`, gzipped.
@@ -1474,6 +1493,21 @@ fn serveOnce(server: *std.Io.net.Server, serve: Serve) void {
             }
             request.respond("{\"ok\":true}\n", .{ .status = if (found) .ok else .bad_request }) catch return;
         },
+        .refuse_final, .refuse_then_ok => {
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(io, &read_buf);
+            var http_server: std.http.Server = .init(&reader.interface, &writer.interface);
+            var request = http_server.receiveHead() catch return;
+            const final = serve == .refuse_final;
+            request.respond("{\"error\":{\"message\":\"no\"}}", .{
+                .status = if (final) .too_many_requests else .bad_request,
+                .keep_alive = !final,
+                .extra_headers = &.{.{ .name = "X-Should-Retry", .value = if (final) "false" else "true" }},
+            }) catch return;
+            if (final) return;
+            request = http_server.receiveHead() catch return;
+            request.respond("{\"ok\":true}\n", .{ .keep_alive = true }) catch return;
+        },
         .respond_deprecated, .reject_with_gateway_error => {
             var read_buf: [4096]u8 = undefined;
             var reader = stream.reader(io, &read_buf);
@@ -1515,6 +1549,25 @@ test "capture_headers keeps the named headers of a successful JSON call" {
         return error.TestUnexpectedResult;
     } else |err| try std.testing.expect(isStaleConnection(err));
     try std.testing.expectEqual(0, t.transport.last_headers.items.len);
+}
+
+test "X-Should-Retry: false stops a retry on a retryable status" {
+    var t: Loopback = try .init();
+    defer t.deinit();
+    t.transport.retry_policy = .{ .initial_backoff_ms = 1, .jitter = false };
+
+    // A retry would reach no server and time out instead.
+    try std.testing.expectError(error.ApiError, t.fetch(.refuse_final));
+    try std.testing.expectEqual(429, t.transport.last_error.status);
+}
+
+test "X-Should-Retry: true retries any failed status" {
+    var t: Loopback = try .init();
+    defer t.deinit();
+    t.transport.retry_policy = .{ .initial_backoff_ms = 1, .jitter = false };
+    var response = try t.fetch(.refuse_then_ok);
+    defer response.deinit();
+    try std.testing.expect(response.value.ok);
 }
 
 test "a failed call keeps its captured headers" {
