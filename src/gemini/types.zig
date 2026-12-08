@@ -3,12 +3,17 @@ const jsonutil = @import("../json.zig");
 
 // --- Enums ---
 
-/// The service tier for the request.
-pub const ServiceTier = enum {
+/// The service tier of a request. Known values are void tags; any value the
+/// API adds later is preserved in `unknown` rather than failing the parse.
+pub const ServiceTier = union(enum) {
     unspecified,
     flex,
     standard,
     priority,
+    unknown: []const u8,
+
+    pub const jsonParse = jsonutil.StringUnionMethods(@This()).jsonParse;
+    pub const jsonStringify = jsonutil.StringUnionMethods(@This()).jsonStringify;
 };
 
 /// The harm category that a piece of content may be classified under. Known
@@ -443,6 +448,8 @@ pub const Part = struct {
     spreadsheetMetadata: ?SpreadsheetMetadata = null,
     /// Audio preprocessing options, for audio in `inlineData` or `fileData`.
     audioMetadata: ?AudioMetadata = null,
+    /// How the model uses an input image; only valid on image parts.
+    imageMetadata: ?ImageMetadata = null,
     /// Media resolution for the input media.
     mediaResolution: ?MediaResolution = null,
     /// Custom metadata associated with the Part.
@@ -924,6 +931,26 @@ pub const AudioMetadata = struct {
     endOffset: ?[]const u8 = null,
 };
 
+/// How the model uses an input image in a masked edit.
+pub const ImageReferenceType = union(enum) {
+    REFERENCE_TYPE_UNSPECIFIED,
+    /// The image to edit; the mask is applied to it. At most one per turn.
+    BASE_IMAGE,
+    /// A mask over the base image: white pixels mark the area to edit. Must
+    /// match the base image's size.
+    MASK,
+    unknown: []const u8,
+
+    pub const jsonParse = jsonutil.StringUnionMethods(@This()).jsonParse;
+    pub const jsonStringify = jsonutil.StringUnionMethods(@This()).jsonStringify;
+};
+
+/// Metadata describing how the model uses an input image Part.
+pub const ImageMetadata = struct {
+    /// How the model uses this image.
+    referenceType: ?ImageReferenceType = null,
+};
+
 /// A response candidate generated from the model.
 pub const Candidate = struct {
     /// The generated content.
@@ -1005,6 +1032,8 @@ pub const UsageMetadata = struct {
     promptTokensDetails: ?[]const ModalityTokenCount = null,
     /// Per-modality breakdown of tool use prompt tokens.
     toolUsePromptTokensDetails: ?[]const ModalityTokenCount = null,
+    /// The service tier that served the request.
+    serviceTier: ?ServiceTier = null,
 };
 
 /// Content filter results for a prompt. Only present when no candidates were
@@ -1373,4 +1402,32 @@ test "Part sends empty text on a signature-only part" {
         try std.json.Stringify.value(c.part, .{ .emit_null_optional_fields = false }, &buf.writer);
         try std.testing.expectEqualStrings(c.want, buf.written());
     }
+}
+
+test "UsageMetadata parses serviceTier, keeping unknown tiers" {
+    const json =
+        \\{"usageMetadata":{"totalTokenCount":3,"serviceTier":"flex"}}
+    ;
+    const parsed = try std.json.parseFromSlice(GenerateContentResponse, std.testing.allocator, json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.usageMetadata.?.serviceTier.? == .flex);
+
+    const future = try std.json.parseFromSlice(UsageMetadata, std.testing.allocator,
+        \\{"serviceTier":"batch"}
+    , .{ .ignore_unknown_fields = true });
+    defer future.deinit();
+    try std.testing.expectEqualStrings("batch", future.value.serviceTier.?.unknown);
+}
+
+test "Part serializes imageMetadata" {
+    const part: Part = .{
+        .inlineData = .{ .data = "AA==", .mimeType = "image/png" },
+        .imageMetadata = .{ .referenceType = .MASK },
+    };
+    var buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer buf.deinit();
+    try std.json.Stringify.value(part, .{ .emit_null_optional_fields = false }, &buf.writer);
+    try std.testing.expectEqualStrings(
+        \\{"inlineData":{"data":"AA==","mimeType":"image/png"},"imageMetadata":{"referenceType":"MASK"}}
+    , buf.written());
 }
