@@ -83,7 +83,7 @@ pub const Source = struct {
 };
 
 pub const AskOptions = struct {
-    /// Null asks the provider's default model.
+    /// Null asks the credentials' model, else the provider's default.
     model: ?[]const u8 = null,
 };
 
@@ -121,6 +121,10 @@ pub const Credentials = struct {
     api_key: []const u8,
     /// Null is the provider's default.
     base_url: ?[]const u8,
+    /// The model to ask when the ask names none, e.g. a gateway's alias;
+    /// null is the provider's default. Need only last until the credentials
+    /// are read, like `api_key`.
+    model: ?[]const u8 = null,
     /// Sent with every ask on these credentials only. Borrowed: it must
     /// outlive the pool.
     extra_headers: []const std.http.Header = &.{},
@@ -195,12 +199,13 @@ pub fn ask(
     options: AskOptions,
     failure: *Failure,
 ) !types.Response {
-    const pooled = try self.take();
-    defer self.put(pooled);
+    const taken = try self.take(arena);
+    defer self.put(taken.pooled);
+    const requested = options.model orelse taken.model;
 
-    switch (pooled.client) {
+    switch (taken.pooled.client) {
         .typesafe => |client| {
-            const model = options.model orelse Provider.typesafe.defaultModel();
+            const model = requested orelse Provider.typesafe.defaultModel();
             const request = try typesafe_adapter.toTypesafe(arena, state, questions);
             var response = client.ask(request.state, request.questions, .{ .model = model }) catch |err| {
                 if (err == error.ApiError) try failed(arena, &client.transport, failure);
@@ -210,7 +215,7 @@ pub fn ask(
             return typesafe_adapter.fromTypesafe(&response);
         },
         .gemini => |client| {
-            const model = options.model orelse Provider.gemini.defaultModel();
+            const model = requested orelse Provider.gemini.defaultModel();
             const request = try gemini_adapter.toGemini(arena, state, questions);
             var response = client.createDecision(model, request.input, request.questions) catch |err| {
                 if (err == error.ApiError) try failed(arena, &client.transport, failure);
@@ -229,15 +234,24 @@ fn failed(arena: std.mem.Allocator, transport: *const http.Transport, failure: *
     };
 }
 
-fn take(self: *Pool) !Pooled {
+/// A client for the current credentials, and their model.
+const Taken = struct {
+    pooled: Pooled,
+    /// In the arena `take` was given: sourced credentials need only last
+    /// while the mutex is held.
+    model: ?[]const u8,
+};
+
+fn take(self: *Pool, arena: std.mem.Allocator) !Taken {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     const sourced = if (self.options.source) |s| try s.credentials(s.context) else null;
     const credentials = sourced orelse
         try envCredentials(self.environ(), self.options.provider_env_var_name);
+    const model: ?[]const u8 = if (credentials.model) |m| try arena.dupe(u8, m) else null;
 
     while (self.idle.pop()) |pooled| {
-        if (pooled.matches(credentials)) return pooled;
+        if (pooled.matches(credentials)) return .{ .pooled = pooled, .model = model };
         self.destroy(pooled);
     }
 
@@ -246,7 +260,7 @@ fn take(self: *Pool) !Pooled {
     const url_copy: ?[]const u8 = if (credentials.base_url) |url| try self.allocator.dupe(u8, url) else null;
     errdefer if (url_copy) |url| self.allocator.free(url);
 
-    return .{
+    return .{ .model = model, .pooled = .{
         .api_key = key_copy,
         .base_url = url_copy,
         .extra_headers = credentials.extra_headers,
@@ -269,7 +283,7 @@ fn take(self: *Pool) !Pooled {
                 .capture_headers = credentials.capture_headers,
             }) },
         },
-    };
+    } };
 }
 
 fn create(self: *Pool, comptime Client: type, api_key: []const u8, options: Client.InitOptions) !*Client {
@@ -351,21 +365,21 @@ test "decisions.Pool: a client is reused, and retired when its credentials chang
     var pool: Pool = .init(std.testing.io, std.testing.allocator, firstKey, .{});
     defer pool.deinit();
 
-    const first = try pool.take();
+    const first = (try pool.take(std.testing.allocator)).pooled;
     try std.testing.expectEqualStrings("first-key", first.client.typesafe.api_key);
     try std.testing.expectEqualStrings(TypesafeClient.default_base_url, first.client.typesafe.base_url);
     pool.put(first);
     try std.testing.expectEqual(1, pool.idle.items.len);
 
     // Same environment, so the warm client comes back rather than a new one.
-    const again = try pool.take();
+    const again = (try pool.take(std.testing.allocator)).pooled;
     try std.testing.expectEqual(first.client.typesafe, again.client.typesafe);
     pool.put(again);
 
     // A client borrows its key, so one built from an environment that has
     // since changed cannot be handed out again.
     pool.environ = secondKey;
-    const replaced = try pool.take();
+    const replaced = (try pool.take(std.testing.allocator)).pooled;
     try std.testing.expect(replaced.client.typesafe != first.client.typesafe);
     try std.testing.expectEqualStrings("second-key", replaced.client.typesafe.api_key);
     pool.put(replaced);
@@ -378,10 +392,10 @@ test "decisions.Pool: a changed base URL retires a client too" {
     var pool: Pool = .init(std.testing.io, std.testing.allocator, firstKey, .{});
     defer pool.deinit();
 
-    const first = try pool.take();
+    const first = (try pool.take(std.testing.allocator)).pooled;
     pool.put(first);
     pool.environ = firstKeyAndBaseUrl;
-    const second = try pool.take();
+    const second = (try pool.take(std.testing.allocator)).pooled;
     try std.testing.expect(second.client.typesafe != first.client.typesafe);
     try std.testing.expectEqualStrings("http://127.0.0.1:9999", second.client.typesafe.base_url);
     pool.put(second);
@@ -393,13 +407,13 @@ test "decisions.Pool: TypeSafe answers unless the provider variable names Gemini
     var pool: Pool = .init(std.testing.io, std.testing.allocator, bothKeys, .{ .provider_env_var_name = "DECISION_PROVIDER" });
     defer pool.deinit();
 
-    const typesafe = try pool.take();
+    const typesafe = (try pool.take(std.testing.allocator)).pooled;
     try std.testing.expectEqualStrings("ts-key", typesafe.client.typesafe.api_key);
     pool.put(typesafe);
 
     // Switching provider retires the idle TypeSafe client.
     pool.environ = bothKeysGeminiForced;
-    const gemini = try pool.take();
+    const gemini = (try pool.take(std.testing.allocator)).pooled;
     try std.testing.expectEqualStrings("gemini-key", gemini.client.gemini.api_key);
     pool.put(gemini);
     try std.testing.expectEqual(1, pool.idle.items.len);
@@ -423,7 +437,7 @@ test "decisions.envCredentials: a forced provider needs its own key" {
 test "decisions.Pool: no key is an error, not a client that cannot ask" {
     var pool: Pool = .init(std.testing.io, std.testing.allocator, noKey, .{});
     defer pool.deinit();
-    try std.testing.expectError(error.MissingApiKey, pool.take());
+    try std.testing.expectError(error.MissingApiKey, pool.take(std.testing.allocator));
 }
 
 /// Hands out `credentials`, or nothing; counts the calls.
@@ -453,7 +467,7 @@ test "decisions.Pool: sourced credentials win over the environment, read on ever
     const key = "gateway-token";
     @memcpy(src.key_buf[0..key.len], key);
     src.credentials = .{ .provider = .typesafe, .api_key = src.key_buf[0..key.len], .base_url = "http://127.0.0.1:9999/typesafe" };
-    const gateway = try pool.take();
+    const gateway = (try pool.take(std.testing.allocator)).pooled;
     // Copied: the source's buffer can change once it has returned.
     src.key_buf[0] = 'X';
     try std.testing.expectEqualStrings("gateway-token", gateway.client.typesafe.api_key);
@@ -461,7 +475,7 @@ test "decisions.Pool: sourced credentials win over the environment, read on ever
     pool.put(gateway);
 
     src.credentials = null;
-    const own = try pool.take();
+    const own = (try pool.take(std.testing.allocator)).pooled;
     try std.testing.expectEqualStrings("first-key", own.client.typesafe.api_key);
     try std.testing.expectEqualStrings(TypesafeClient.default_base_url, own.client.typesafe.base_url);
     pool.put(own);
@@ -476,14 +490,37 @@ test "decisions.Pool: extra headers go only with the credentials that carry them
 
     const extra = [_]std.http.Header{.{ .name = "X-Client-Version", .value = "1.0" }};
     src.credentials = .{ .provider = .typesafe, .api_key = "tok", .base_url = null, .extra_headers = &extra };
-    const with = try pool.take();
+    const with = (try pool.take(std.testing.allocator)).pooled;
     try std.testing.expectEqualSlices(std.http.Header, &extra, with.client.typesafe.transport.extra_headers);
     pool.put(with);
 
     // Same key without the headers: the idle client is retired, not reused.
     src.credentials = .{ .provider = .typesafe, .api_key = "tok", .base_url = null };
-    const without = try pool.take();
+    const without = (try pool.take(std.testing.allocator)).pooled;
     try std.testing.expectEqual(0, without.client.typesafe.transport.extra_headers.len);
     pool.put(without);
     try std.testing.expectEqual(1, pool.idle.items.len);
+}
+
+test "decisions.Pool: the credentials' model is copied for the ask, and none leaves it null" {
+    var src: TestSource = .{};
+    var pool: Pool = .init(std.testing.io, std.testing.allocator, noKey, .{ .source = src.source() });
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    var name_buf = "default".*;
+    src.credentials = .{ .provider = .typesafe, .api_key = "tok", .base_url = null, .model = &name_buf };
+    const first = try pool.take(arena.allocator());
+    // Copied: the source's buffer can change once it has returned.
+    name_buf[0] = 'X';
+    try std.testing.expectEqualStrings("default", first.model.?);
+    pool.put(first.pooled);
+
+    src.credentials = .{ .provider = .typesafe, .api_key = "tok", .base_url = null };
+    const second = try pool.take(arena.allocator());
+    try std.testing.expectEqual(null, second.model);
+    // The model isn't the client's: the idle one is reused.
+    try std.testing.expectEqual(first.pooled.client.typesafe, second.pooled.client.typesafe);
+    pool.put(second.pooled);
 }
