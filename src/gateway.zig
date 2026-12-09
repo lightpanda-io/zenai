@@ -21,6 +21,24 @@ pub const Route = struct {
     /// gateway maps; null is the protocol's default. What else the route
     /// serves is the gateway's to list.
     model: ?[]const u8 = null,
+    /// The same use in other protocols, for a caller that must speak one of
+    /// them.
+    alternatives: []const Alternative = &.{},
+
+    pub const Alternative = struct {
+        protocol: []const u8,
+        path: []const u8,
+    };
+
+    /// The route in `protocol`: this one, or an alternative with this
+    /// route's model; null when the use isn't served in it.
+    pub fn speaking(self: Route, protocol: []const u8) ?Route {
+        if (std.mem.eql(u8, self.protocol, protocol)) return self;
+        for (self.alternatives) |a| {
+            if (std.mem.eql(u8, a.protocol, protocol)) return .{ .protocol = a.protocol, .path = a.path, .model = self.model };
+        }
+        return null;
+    }
 };
 
 pub const RouteError = error{
@@ -180,6 +198,21 @@ test "Gateway.endpoint: the route's protocol at the gateway's URL, defaulting to
     for ([_][]const u8{ "brand-new", "ollama", "codex" }) |protocol| {
         try testing.expectError(error.UnsupportedProtocol, test_gateway.endpoint(a, .{ .protocol = protocol, .path = "/x" }));
     }
+}
+
+test "Route.speaking: the route itself, an alternative with its model, or null" {
+    const route: Route = .{
+        .protocol = "typesafe",
+        .path = "/decisions/typesafe",
+        .model = "default",
+        .alternatives = &.{.{ .protocol = "gemini", .path = "/decisions/gemini" }},
+    };
+    try testing.expectEqualStrings("/decisions/typesafe", route.speaking("typesafe").?.path);
+    const gemini = route.speaking("gemini").?;
+    try testing.expectEqualStrings("gemini", gemini.protocol);
+    try testing.expectEqualStrings("/decisions/gemini", gemini.path);
+    try testing.expectEqualStrings("default", gemini.model.?);
+    try testing.expectEqual(null, route.speaking("anthropic"));
 }
 
 test "Gateway.decisionCredentials: decision providers only, keeping the gateway's error headers" {
