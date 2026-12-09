@@ -17,8 +17,28 @@ const log = std.log.scoped(.zenai);
 pub const Route = struct {
     protocol: []const u8,
     path: []const u8,
-    /// The only model the route serves; null lets the caller pick.
+    /// The model to send unless the caller names another, e.g. an alias the
+    /// gateway maps; null is the protocol's default. What else the route
+    /// serves is the gateway's to list.
     model: ?[]const u8 = null,
+    /// The same use in other protocols, for a caller that must speak one of
+    /// them.
+    alternatives: []const Alternative = &.{},
+
+    pub const Alternative = struct {
+        protocol: []const u8,
+        path: []const u8,
+    };
+
+    /// The route in `protocol`: this one, or an alternative with this
+    /// route's model; null when the use isn't served in it.
+    pub fn speaking(self: Route, protocol: []const u8) ?Route {
+        if (std.mem.eql(u8, self.protocol, protocol)) return self;
+        for (self.alternatives) |a| {
+            if (std.mem.eql(u8, a.protocol, protocol)) return .{ .protocol = a.protocol, .path = a.path, .model = self.model };
+        }
+        return null;
+    }
 };
 
 pub const RouteError = error{
@@ -102,7 +122,6 @@ pub const Gateway = struct {
             .key = self.key,
             .base_url = try self.routeUrl(arena, route),
             .default_model = route.model,
-            .models = if (route.model) |m| try arena.dupe([]const u8, &.{m}) else null,
             .extra_headers = self.extra_headers,
             .capture_headers = self.capture_headers,
         };
@@ -114,6 +133,7 @@ pub const Gateway = struct {
             .provider = std.meta.stringToEnum(Pool.Provider, route.protocol) orelse return error.UnsupportedProtocol,
             .api_key = self.key,
             .base_url = try self.routeUrl(arena, route),
+            .model = route.model,
             .extra_headers = self.extra_headers,
             .capture_headers = self.capture_headers,
         };
@@ -157,7 +177,7 @@ const testing = std.testing;
 
 const test_gateway: Gateway = .{ .url = "https://gw", .key = "tok", .capture_headers = &.{"x-gw-error"} };
 
-test "Gateway.endpoint: the route's protocol at the gateway's URL, serving only the route's model" {
+test "Gateway.endpoint: the route's protocol at the gateway's URL, defaulting to the route's model" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -167,7 +187,8 @@ test "Gateway.endpoint: the route's protocol at the gateway's URL, serving only 
     try testing.expectEqualStrings("https://gw/gemini", ep.base_url.?);
     try testing.expectEqualStrings("tok", ep.key);
     try testing.expectEqualStrings("default", ep.defaultModel());
-    try testing.expectEqualDeep(@as([]const []const u8, &.{"default"}), ep.models.?);
+    // The gateway lists what else it serves.
+    try testing.expectEqual(null, ep.models);
     try testing.expectEqualDeep(@as([]const []const u8, &.{"x-gw-error"}), ep.capture_headers);
 
     const any_model = try test_gateway.endpoint(a, .{ .protocol = "anthropic", .path = "/anthropic" });
@@ -179,6 +200,21 @@ test "Gateway.endpoint: the route's protocol at the gateway's URL, serving only 
     }
 }
 
+test "Route.speaking: the route itself, an alternative with its model, or null" {
+    const route: Route = .{
+        .protocol = "typesafe",
+        .path = "/decisions/typesafe",
+        .model = "default",
+        .alternatives = &.{.{ .protocol = "gemini", .path = "/decisions/gemini" }},
+    };
+    try testing.expectEqualStrings("/decisions/typesafe", route.speaking("typesafe").?.path);
+    const gemini = route.speaking("gemini").?;
+    try testing.expectEqualStrings("gemini", gemini.protocol);
+    try testing.expectEqualStrings("/decisions/gemini", gemini.path);
+    try testing.expectEqualStrings("default", gemini.model.?);
+    try testing.expectEqual(null, route.speaking("anthropic"));
+}
+
 test "Gateway.decisionCredentials: decision providers only, keeping the gateway's error headers" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -187,6 +223,9 @@ test "Gateway.decisionCredentials: decision providers only, keeping the gateway'
     try testing.expectEqualStrings("https://gw/typesafe", c.base_url.?);
     try testing.expectEqualStrings("tok", c.api_key);
     try testing.expectEqualDeep(@as([]const []const u8, &.{"x-gw-error"}), c.capture_headers);
+    try testing.expectEqual(null, c.model);
+    const named = try test_gateway.decisionCredentials(arena.allocator(), .{ .protocol = "gemini", .path = "/decisions", .model = "default" });
+    try testing.expectEqualStrings("default", named.model.?);
     try testing.expectError(error.UnsupportedProtocol, test_gateway.decisionCredentials(arena.allocator(), .{ .protocol = "anthropic", .path = "/a" }));
 }
 
