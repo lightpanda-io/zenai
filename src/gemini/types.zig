@@ -233,13 +233,28 @@ pub const ToolType = enum {
     MEDIA_PROCESSING,
 };
 
-/// How the model processes input media for understanding.
+/// The strategy the model uses to process a part's media. Only meaningful for
+/// video parts; other parts ignore it.
 pub const MediaProcessing = enum {
+    /// The model's default processing strategy.
     MEDIA_PROCESSING_UNSPECIFIED,
     /// Fixed-rate frame extraction; all frames placed in context.
     STATIC,
     /// Model-driven dynamic navigation. Recommended for most use cases.
     AGENTIC,
+};
+
+/// Request-level prefix caching mode.
+pub const RequestCacheControlMode = enum {
+    /// Set `mode` explicitly when `cacheControl` is provided.
+    MODE_UNSPECIFIED,
+    /// Disables cache writes for this request while still allowing cached reads.
+    OFF,
+};
+
+/// Request-level prefix caching controls.
+pub const RequestCacheControl = struct {
+    mode: RequestCacheControlMode,
 };
 
 /// Audio transcription mode.
@@ -765,6 +780,10 @@ pub const GenerateContentRequest = struct {
     /// Resumes generation from a candidate that stopped with `CONTINUATION`
     /// (base64, as returned).
     continuationToken: ?[]const u8 = null,
+    /// Request-level prefix caching controls; omitted, the project default
+    /// applies. Cannot be combined with `generationConfig.cachedContent` unless
+    /// `mode` is `OFF`. Developer API only: Vertex AI rejects it.
+    cacheControl: ?RequestCacheControl = null,
 };
 
 // --- Response Types ---

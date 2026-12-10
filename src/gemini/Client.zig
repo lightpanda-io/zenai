@@ -132,6 +132,8 @@ pub const RequestOptions = struct {
     /// Resume from a candidate that stopped with `CONTINUATION` (its
     /// `continuationToken`, as returned).
     continuationToken: ?[]const u8 = null,
+    /// Request-level prefix caching controls (Developer API only).
+    cacheControl: ?types.RequestCacheControl = null,
     /// When a response stops with `CONTINUATION` before the model finishes,
     /// send the same request again with its continuation token until it does.
     /// `generateContent` returns the responses merged into one, and streaming
@@ -151,6 +153,7 @@ fn generateRequest(contents: []const Content, config: ?GenerationConfig, options
         .modelArmorConfig = options.modelArmorConfig,
         .serviceTier = options.serviceTier,
         .continuationToken = options.continuationToken,
+        .cacheControl = options.cacheControl,
     };
 }
 

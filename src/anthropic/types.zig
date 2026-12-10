@@ -71,6 +71,10 @@ pub const ContentBlockParam = struct {
     source: ?ImageSource = null,
     /// Whether the tool result is an error (type="tool_result").
     is_error: ?bool = null,
+    /// State of the tool call after this result (type="tool_result"). Not
+    /// sent together with `is_error`; without it the call ends `failed` if
+    /// `is_error` is true and `completed` otherwise.
+    status: ?ToolResultStatus = null,
     /// For a toolset member tool_use, the toolset family it belongs to; for a
     /// toolset member tool_result, the toolset family of the paired tool_use.
     toolset_name: ?[]const u8 = null,
@@ -78,6 +82,18 @@ pub const ContentBlockParam = struct {
     thinking: ?[]const u8 = null,
     /// Opaque signature for thinking continuation (type="thinking").
     signature: ?[]const u8 = null,
+};
+
+/// State of a tool call after a `tool_result`.
+pub const ToolResultStatus = enum {
+    /// Keeps the call open so later user messages can send more results for
+    /// it. Only for a direct call to a custom tool, and the request must
+    /// declare the `wait_20261101` tool.
+    running,
+    /// Ends the call.
+    completed,
+    /// Ends the call as an error, like `is_error: true`.
+    failed,
 };
 
 pub const ToolResultContent = union(enum) {
@@ -258,6 +274,7 @@ pub const RefusalCategory = union(enum) {
     frontier_llm,
     reasoning_extraction,
     general_harms,
+    cryptanalysis,
     unknown: []const u8,
 
     pub const jsonParse = jsonutil.StringUnionMethods(@This()).jsonParse;

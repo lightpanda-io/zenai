@@ -1057,6 +1057,11 @@ fn frameSse(line: []const u8) LineFrame {
     return .{ .parse = json_data };
 }
 
+/// Drops one leading UTF-8 BOM, which WHATWG SSE parsing ignores.
+fn stripBom(line: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, line, "\u{FEFF}")) line[3..] else line;
+}
+
 fn frameNdjson(line: []const u8) LineFrame {
     if (line.len == 0) return .skip;
     return .{ .parse = line };
@@ -1123,15 +1128,20 @@ fn streamLinesOnce(
     var event_arena: std.heap.ArenaAllocator = .init(allocator);
     defer event_arena.deinit();
 
+    var first_line = true;
     while (true) {
         _ = event_arena.reset(.retain_capacity);
-        const line = reader.takeDelimiter('\n') catch |err| switch (err) {
+        var line: []const u8 = reader.takeDelimiter('\n') catch |err| switch (err) {
             error.StreamTooLong => return error.InvalidSseData,
             error.ReadFailed => {
                 guard.poison();
                 return;
             },
         } orelse return;
+        if (first_line) {
+            first_line = false;
+            line = stripBom(line);
+        }
 
         const json_data = switch (frame(std.mem.trimEnd(u8, line, "\r"))) {
             .skip => continue,
@@ -1267,6 +1277,12 @@ test "setUnparsedDetail records the error and the head of the body" {
     const message = transport.last_error.message.?;
     try std.testing.expect(std.mem.startsWith(u8, message, "unexpected response (UnexpectedToken): xxx"));
     try std.testing.expectEqual("unexpected response (UnexpectedToken): ".len + 256, message.len);
+}
+
+test "stripBom drops one leading BOM" {
+    try std.testing.expectEqualStrings("data: {}", stripBom("\u{FEFF}data: {}"));
+    try std.testing.expectEqualStrings("\u{FEFF}data: {}", stripBom("\u{FEFF}\u{FEFF}data: {}"));
+    try std.testing.expectEqualStrings("data: {}", stripBom("data: {}"));
 }
 
 test "frameSse skips an event with no data" {
