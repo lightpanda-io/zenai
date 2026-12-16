@@ -3,7 +3,7 @@
 //! One shared `input` is evaluated once against a map of typed questions, and
 //! each question gets a calibrated answer back under the same id:
 //!
-//!   - `noul`   — the probability, in [0.01, 0.99], that a proposition holds.
+//!   - `noul`   — the probability, in [0, 1], that a proposition holds.
 //!   - `choice` — one option from a labelled set, with per-option probabilities.
 //!   - `score`  — an expected position on an ordered 2–255 level scale.
 //!
@@ -145,7 +145,7 @@ pub const Probabilities = StringMap(f64);
 pub const Legend = StringMap([]const u8);
 
 pub const NoulAnswer = struct {
-    /// Calibrated P(true), in [0.01, 0.99].
+    /// Calibrated P(true), in [0, 1].
     noul: f64 = 0,
     /// `max(noul, 1 - noul)`.
     confidence: f64 = 0,
@@ -165,7 +165,8 @@ pub const ScoreAnswer = struct {
     score: f64 = 0,
     legend: Legend = .{},
     probabilities: Probabilities = .{},
-    /// The highest level probability.
+    /// Depending on the model, how tightly predictions cluster around
+    /// `score`, or the highest level probability.
     confidence: f64 = 0,
 
     /// The legend entry whose level index is nearest `score`; null when the

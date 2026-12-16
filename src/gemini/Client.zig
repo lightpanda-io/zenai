@@ -161,7 +161,7 @@ fn generateRequest(contents: []const Content, config: ?GenerationConfig, options
 /// Call `deinit()` when done to free all resources.
 pub const Response = http.Response;
 
-pub const ApiError = error{ MissingApiKey, UnsupportedByBackend } || http.FetchError;
+pub const ApiError = error{ MissingApiKey, UnsupportedByBackend, InvalidModelName } || http.FetchError;
 
 // --- Internal helpers ---
 
@@ -201,6 +201,39 @@ fn writeHost(self: *const Client, w: *std.Io.Writer) std.Io.Writer.Error!void {
     return w.writeAll("https://aiplatform.googleapis.com");
 }
 
+/// Rejects a model name that could change which resource or query its URL
+/// names: control characters, space, any of `? # & \ { }`, a percent-encoded
+/// `/`, `\`, `?`, `#`, NUL or `%`, and `.` or `..` path segments. Mirrors
+/// go-genai's path-parameter check.
+fn validatePathParam(value: []const u8) error{InvalidModelName}!void {
+    for (value) |c| switch (c) {
+        0...0x20, 0x7f, '?', '#', '&', '\\', '{', '}' => return error.InvalidModelName,
+        else => {},
+    };
+    for ([_][]const u8{ "%2f", "%5c", "%3f", "%23", "%00", "%25" }) |seq| {
+        if (std.ascii.findIgnoreCase(value, seq) != null) return error.InvalidModelName;
+    }
+    var segments = std.mem.splitScalar(u8, value, '/');
+    while (segments.next()) |segment| {
+        const base = segment[0 .. std.mem.findScalar(u8, segment, ';') orelse segment.len];
+        if (isDotSegment(base)) return error.InvalidModelName;
+    }
+}
+
+/// "." or "..", with any dot spelled "%2e" (case ignored).
+fn isDotSegment(segment: []const u8) bool {
+    var rest = segment;
+    var dots: usize = 0;
+    while (rest.len > 0) : (dots += 1) {
+        if (rest[0] == '.') {
+            rest = rest[1..];
+        } else if (rest.len >= 3 and std.ascii.eqlIgnoreCase(rest[0..3], "%2e")) {
+            rest = rest[3..];
+        } else return false;
+    }
+    return dots == 1 or dots == 2;
+}
+
 const UrlOptions = struct {
     /// RPC verb appended as ":{action}"; null for plain resource GETs.
     action: ?[]const u8 = null,
@@ -216,7 +249,8 @@ const UrlOptions = struct {
 /// resource ("publishers/google/models/{model}" for bare names, "org/name" to
 /// "publishers/{org}/models/{name}"); names already prefixed with
 /// "projects/", "models/" or "publishers/" pass through.
-fn modelUrl(self: *const Client, model: []const u8, opts: UrlOptions) error{OutOfMemory}![]u8 {
+fn modelUrl(self: *const Client, model: []const u8, opts: UrlOptions) error{ OutOfMemory, InvalidModelName }![]u8 {
+    try validatePathParam(model);
     var buf: std.Io.Writer.Allocating = .init(self.transport.allocator);
     errdefer buf.deinit();
     self.writeModelUrl(&buf.writer, model, opts) catch return error.OutOfMemory;
@@ -314,7 +348,7 @@ pub fn generateContentFromText(
 
 // --- Streaming ---
 
-pub const StreamError = error{MissingApiKey} || http.SseError;
+pub const StreamError = error{ MissingApiKey, InvalidModelName } || http.SseError;
 
 /// Generate content with streaming via Server-Sent Events.
 /// The `callback` is invoked for each chunk as it arrives.
@@ -547,6 +581,7 @@ pub fn embedContent(
 ) !Response(types.EmbedContentResponse) {
     try self.requireDeveloperApi();
     if (self.api_key.len == 0) return error.MissingApiKey;
+    try validatePathParam(model);
     const url = try self.transport.allocator.print("{s}/{s}/models/{s}:embedContent", .{ self.devBaseUrl(), self.api_version, model });
     defer self.transport.allocator.free(url);
     return self.fetchPost(url, types.EmbedContentRequest{
@@ -630,6 +665,23 @@ test "modelUrl: developer API" {
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
         url,
     );
+}
+
+test "modelUrl: rejects names that change the path or query" {
+    var client = Client.init(std.testing.io, std.testing.allocator, "key", .{});
+    defer client.deinit();
+    for ([_][]const u8{
+        "..",      "models/../files", "a/%2E%2e/b", "a/.;x/b",
+        "m?key=x", "m#frag",          "m&x",        "m\\n",
+        "m n",     "m\x00",           "m{x}",       "a%2Fb",
+        "a%5cb",   "a%3Fb",           "a%23b",      "a%2500",
+    }) |bad| {
+        try std.testing.expectError(error.InvalidModelName, client.modelUrl(bad, .{}));
+    }
+    for ([_][]const u8{ "gemini-2.5-flash", "models/gemini-2.5-flash", "meta/llama-x", "a/...b/c", "m.v1" }) |good| {
+        const url = try client.modelUrl(good, .{});
+        std.testing.allocator.free(url);
+    }
 }
 
 test "modelUrl: vertex express mode" {

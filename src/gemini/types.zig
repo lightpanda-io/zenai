@@ -242,6 +242,9 @@ pub const MediaProcessing = enum {
     STATIC,
     /// Model-driven dynamic navigation. Recommended for most use cases.
     AGENTIC,
+    /// The server picks STATIC or AGENTIC for each video by its duration:
+    /// short videos statically, long ones agentically.
+    AUTO,
 };
 
 /// Request-level prefix caching mode.

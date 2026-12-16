@@ -271,7 +271,8 @@ pub const ChatCompletionRequest = struct {
     frequency_penalty: ?f32 = null,
     /// Presence penalty (-2.0 to 2.0).
     presence_penalty: ?f32 = null,
-    /// Up to 4 sequences where generation stops.
+    /// Up to 4 sequences where generation stops. Leave null for models that
+    /// don't support stop sequences, such as gpt-6.3-astra and gpt-6-luna.
     stop: ?[]const []const u8 = null,
     /// Whether to stream the response.
     stream: ?bool = null,
