@@ -39,8 +39,9 @@ pub const Content = union(enum) {
     }
 };
 
-/// Request body compression for `Client.ask`.
-pub const Compression = http.Compression;
+/// Request body compression for `Client.ask`. `.gzip` uses Huffman-only
+/// coding when the request carries image assets, LZ77 otherwise.
+pub const Compression = enum { none, gzip };
 pub const compression_min_bytes = http.compression_min_bytes;
 
 // --- Assets (images) ---
@@ -301,6 +302,7 @@ pub const Answer = union(enum) {
         box: BoxCoordinates = .{},
         legend: Legend = .{},
         probabilities: Probabilities = .{},
+        /// Only `box` may omit it or send null.
         confidence: ?f64 = null,
     };
 
@@ -317,7 +319,7 @@ pub const Answer = union(enum) {
                 inline for (@typeInfo(Payload).@"struct".field_names) |name| {
                     const F = @FieldType(Payload, name);
                     const W = @FieldType(Wire, name);
-                    @field(payload, name) = if (W == ?F) @field(w, name) orelse 0 else @field(w, name);
+                    @field(payload, name) = if (W == ?F) @field(w, name) orelse return error.MissingField else @field(w, name);
                 }
                 return @unionInit(Answer, @tagName(tag), payload);
             },
@@ -846,4 +848,17 @@ test "AskResponse parses box answers with and without confidence" {
     try std.testing.expectApproxEqAbs(@as(f64, 0.1), other.top, 1e-12);
     try std.testing.expectEqual(@as(?f64, null), parsed.value.confidence("other"));
     try std.testing.expectEqual(@as(?BoxCoordinates, null), parsed.value.box("absent"));
+}
+
+test "Answer rejects a missing or null confidence outside box answers" {
+    for ([_][]const u8{
+        \\{"type": "choice", "choice": "a", "probabilities": {"a": 1}, "confidence": null}
+        ,
+        \\{"type": "score", "score": 0.5, "legend": {"0": "low", "1": "high"}, "confidence": null}
+        ,
+        \\{"type": "choice", "choice": "a", "probabilities": {"a": 1}}
+        ,
+    }) |fixture| {
+        try std.testing.expectError(error.MissingField, std.json.parseFromSlice(Answer, std.testing.allocator, fixture, .{}));
+    }
 }

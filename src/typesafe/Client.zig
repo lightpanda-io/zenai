@@ -151,7 +151,10 @@ pub fn ask(
     if (options.long_context)
         headers.appendAssumeCapacity(.{ .name = danger_zone_long_context_header, .value = "true" });
 
-    const compression = options.compression orelse self.compression;
+    const compression: http.Compression = switch (options.compression orelse self.compression) {
+        .none => .none,
+        .gzip => if (assets != null) .gzip_huffman else .gzip,
+    };
     return self.transport.postJsonCompressed(url, headers.items, request, compression, AskResponse);
 }
 
