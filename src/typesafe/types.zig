@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const jsonutil = @import("../json.zig");
+const http = @import("../http.zig");
 
 const StringMap = jsonutil.StringMap;
 
@@ -39,16 +40,8 @@ pub const Content = union(enum) {
 };
 
 /// Request body compression for `Client.ask`.
-pub const Compression = enum {
-    /// Send the JSON request body uncompressed.
-    none,
-    /// Compress JSON request bodies of at least `compression_min_bytes` (1 KiB)
-    /// with gzip (`Content-Encoding: gzip`).
-    gzip,
-};
-
-/// Minimum uncompressed payload size (1 KiB) before `.gzip` compresses a body.
-pub const compression_min_bytes: usize = 1024;
+pub const Compression = http.Compression;
+pub const compression_min_bytes = http.compression_min_bytes;
 
 // --- Assets (images) ---
 
@@ -346,8 +339,7 @@ pub const Answer = union(enum) {
     pub fn confidence(self: Answer) ?f64 {
         return switch (self) {
             .noul => null,
-            .box => |a| a.confidence,
-            inline .choice, .score => |a| a.confidence,
+            inline .choice, .score, .box => |a| a.confidence,
         };
     }
 

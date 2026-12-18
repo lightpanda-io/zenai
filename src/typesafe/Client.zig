@@ -5,7 +5,6 @@
 const std = @import("std");
 const types = @import("types.zig");
 const http = @import("../http.zig");
-const jsonutil = @import("../json.zig");
 const retry = @import("../retry.zig");
 const env = @import("../env.zig");
 
@@ -68,8 +67,7 @@ pub const InitOptions = struct {
     base_url: []const u8 = default_base_url,
     /// Model used when `AskOptions.model` is null.
     default_model: []const u8 = types.default_model,
-    /// Request body compression for `ask`. `.gzip` compresses payloads of at
-    /// least `types.compression_min_bytes` (1 KiB) with `Content-Encoding: gzip`.
+    /// Request body compression for `ask`.
     compression: Compression = .none,
     retry_policy: RetryPolicy = .{},
     /// Per-attempt wall-clock bound on non-streaming requests, from an
@@ -135,9 +133,8 @@ pub fn ask(
 ) ApiError!Response(AskResponse) {
     if (self.api_key.len == 0) return error.MissingApiKey;
 
-    const allocator = self.transport.allocator;
-    const url = try allocator.print("{s}/v1/systemone", .{self.base_url});
-    defer allocator.free(url);
+    const url = try self.transport.allocator.print("{s}/v1/systemone", .{self.base_url});
+    defer self.transport.allocator.free(url);
 
     const assets: ?Assets = if (options.assets) |a| if (a.count() > 0) a else null else null;
     const request: AskRequest = .{
@@ -147,66 +144,25 @@ pub fn ask(
         .assets = assets,
     };
 
-    const json_body = try jsonutil.stringifyAlloc(allocator, request, .{ .emit_null_optional_fields = false });
-    defer allocator.free(json_body);
+    var header_buf: [3]std.http.Header = undefined;
+    var headers: std.ArrayList(std.http.Header) = .initBuffer(&header_buf);
+    headers.appendAssumeCapacity((try self.authHeader())[0]);
+    if (needsImagesHeader(assets, questions))
+        headers.appendAssumeCapacity(.{ .name = danger_zone_images_header, .value = "true" });
+    if (options.long_context)
+        headers.appendAssumeCapacity(.{ .name = danger_zone_long_context_header, .value = "true" });
 
     const compression = options.compression orelse self.compression;
-    const compressed: ?[]u8 = if (compression == .gzip and json_body.len >= types.compression_min_bytes)
-        try gzipAlloc(allocator, json_body)
-    else
-        null;
-    defer if (compressed) |buf| allocator.free(buf);
-
-    var header_buf: [4]std.http.Header = undefined;
-    var header_len: usize = 0;
-    header_buf[header_len] = try self.bearer.header(allocator, self.api_key);
-    header_len += 1;
-    if (needsImagesHeader(assets, questions)) {
-        header_buf[header_len] = .{ .name = danger_zone_images_header, .value = "true" };
-        header_len += 1;
-    }
-    if (options.long_context) {
-        header_buf[header_len] = .{ .name = danger_zone_long_context_header, .value = "true" };
-        header_len += 1;
-    }
-    if (compressed != null) {
-        header_buf[header_len] = .{ .name = "Content-Encoding", .value = "gzip" };
-        header_len += 1;
-    }
-
-    return self.transport.fetchJson(.{
-        .location = .{ .url = url },
-        .method = .POST,
-        .payload = compressed orelse json_body,
-        .extra_headers = header_buf[0..header_len],
-        .headers = .{ .content_type = .{ .override = "application/json" } },
-    }, AskResponse);
+    return self.transport.postJsonCompressed(url, headers.items, request, compression, AskResponse);
 }
 
+/// Empty `assets` must already be null.
 fn needsImagesHeader(assets: ?Assets, questions: Questions) bool {
-    if (assets) |a| {
-        if (a.count() > 0) return true;
-    }
+    if (assets != null) return true;
     for (questions.entries) |entry| {
         if (entry.value == .box) return true;
     }
     return false;
-}
-
-/// Compress `data` into a newly-allocated gzip stream.
-pub fn gzipAlloc(allocator: std.mem.Allocator, data: []const u8) std.mem.Allocator.Error![]u8 {
-    var out: std.Io.Writer.Allocating = try .initCapacity(allocator, @max(64, data.len / 2));
-    errdefer out.deinit();
-
-    const window = try allocator.alloc(u8, std.compress.flate.max_window_len);
-    defer allocator.free(window);
-    const comp = try allocator.create(std.compress.flate.Compress);
-    defer allocator.destroy(comp);
-
-    comp.* = std.compress.flate.Compress.init(&out.writer, window, .gzip, .default) catch return error.OutOfMemory;
-    comp.writer.writeAll(data) catch return error.OutOfMemory;
-    comp.finish() catch return error.OutOfMemory;
-    return out.toOwnedSlice();
 }
 
 /// List the model names and aliases this key may send in `AskOptions.model`.
@@ -238,34 +194,8 @@ test "needsImagesHeader detects assets and box questions" {
     const assets: Assets = .init(&.{.{ .key = "img", .value = .{ .format = .png, .data_base64 = "AA==" } }});
 
     try std.testing.expect(!needsImagesHeader(null, plain));
-    try std.testing.expect(!needsImagesHeader(.{}, plain));
     try std.testing.expect(needsImagesHeader(assets, plain));
     try std.testing.expect(needsImagesHeader(null, with_box));
-}
-
-test "gzipAlloc produces a valid gzip stream that round-trips" {
-    const allocator = std.testing.allocator;
-    var input_buf: std.Io.Writer.Allocating = .init(allocator);
-    defer input_buf.deinit();
-    for (0..64) |_| try input_buf.writer.writeAll("The pizza arrived cold and an hour late. ");
-    const input = input_buf.written();
-    const compressed = try gzipAlloc(allocator, input);
-    defer allocator.free(compressed);
-
-    // Gzip magic bytes and meaningful size reduction.
-    try std.testing.expect(compressed.len > 18);
-    try std.testing.expect(compressed.len < input.len);
-    try std.testing.expectEqual(@as(u8, 0x1f), compressed[0]);
-    try std.testing.expectEqual(@as(u8, 0x8b), compressed[1]);
-
-    var in: std.Io.Reader = .fixed(compressed);
-    var window: [std.compress.flate.max_window_len]u8 = undefined;
-    var decomp: std.compress.flate.Decompress = .init(&in, .gzip, &window);
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    _ = try decomp.reader.streamRemaining(&out.writer);
-
-    try std.testing.expectEqualStrings(input, out.written());
 }
 
 test "envDefaultModel falls back to types.default_model when unset" {
