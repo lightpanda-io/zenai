@@ -795,10 +795,10 @@ test "authHeader: api key vs cached bearer token" {
     const key_header = try project_key.authHeader();
     try std.testing.expectEqualStrings("x-goog-api-key", key_header.name);
     try std.testing.expectEqualStrings("key", key_header.value);
-    const url = try project_key.modelUrl("gemini-4-hydrogen", .{ .action = "generateContent" });
+    const url = try project_key.modelUrl("gemini-4-helium", .{ .action = "generateContent" });
     defer std.testing.allocator.free(url);
     try std.testing.expectEqualStrings(
-        "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent",
+        "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/publishers/google/models/gemini-4-helium:generateContent",
         url,
     );
 }
