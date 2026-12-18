@@ -52,6 +52,7 @@ pub const typesafe = struct {
     pub const types = @import("typesafe/types.zig");
     pub const env_var_name = Client.env_var_name;
     pub const base_url_env_var_name = Client.base_url_env_var_name;
+    pub const default_model_env_var_name = Client.default_model_env_var_name;
 };
 
 /// Decision models, from whichever provider has a key: TypeSafe System One

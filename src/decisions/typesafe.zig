@@ -68,9 +68,10 @@ pub fn fromTypesafe(wire: *http.Response(typesafe.AskResponse)) std.mem.Allocato
     const response = wire.value;
 
     const answers = try a.alloc(types.Answers.Entry, response.answers.count());
-    for (response.answers.entries, answers) |entry, *out| {
-        out.* = .{ .key = entry.key, .value = switch (entry.value) {
-            .noul => |n| .{ .noul = .{ .noul = n.noul } },
+    var n: usize = 0;
+    for (response.answers.entries) |entry| {
+        const value: types.Answer = switch (entry.value) {
+            .noul => |v| .{ .noul = .{ .noul = v.noul } },
             .choice => |c| .{ .choice = .{
                 .choice = c.choice,
                 .probabilities = c.probabilities,
@@ -82,12 +83,15 @@ pub fn fromTypesafe(wire: *http.Response(typesafe.AskResponse)) std.mem.Allocato
                 .probabilities = s.probabilities,
                 .confidence = s.confidence,
             } },
-        } };
+            .box => continue,
+        };
+        answers[n] = .{ .key = entry.key, .value = value };
+        n += 1;
     }
 
     return types.adopt(wire, .{
         .model = response.model,
-        .answers = .init(answers),
+        .answers = .init(answers[0..n]),
         .usage = .{ .input_tokens = response.usage.input_tokens, .output_tokens = response.usage.output_tokens },
     });
 }
@@ -128,13 +132,13 @@ test "toTypesafe passes text and JSON content through" {
     }));
 
     try expectJson(typesafe.AskRequest{ .state = request.state, .questions = request.questions },
-        \\{"state":{"url":"https://example.com"},"model":"jev-latest","questions":{"blocked":{"type":"noul","instructions":"Blocked?","criteria":{"true":"A CAPTCHA"}},"pick":{"type":"choice","instructions":"Which?","criteria":{"1":"the first","none":null}},"level":{"type":"score","instructions":"How much?","criteria":["low","high"]}}}
+        \\{"state":{"url":"https://example.com"},"model":"jev-1.16.0","questions":{"blocked":{"type":"noul","instructions":"Blocked?","criteria":{"true":"A CAPTCHA"}},"pick":{"type":"choice","instructions":"Which?","criteria":{"1":"the first","none":null}},"level":{"type":"score","instructions":"How much?","criteria":["low","high"]}}}
     );
 }
 
 test "fromTypesafe takes over the wire response" {
     const parsed = try std.json.parseFromSlice(typesafe.AskResponse, std.testing.allocator,
-        \\{"model":"jev-1.13.0","answers":{
+        \\{"model":"jev-1.16.0","answers":{
         \\  "blocked":{"type":"noul","noul":0.9},
         \\  "pick":{"type":"choice","choice":"1","probabilities":{"1":0.8,"none":0.2},"confidence":0.8},
         \\  "level":{"type":"score","score":0.7,"legend":{"0":"low","1":"high"},"probabilities":{"0":0.3,"1":0.7},"confidence":0.7}
@@ -148,7 +152,7 @@ test "fromTypesafe takes over the wire response" {
     defer response.deinit();
     const r = response.value;
 
-    try std.testing.expectEqualStrings("jev-1.13.0", r.model);
+    try std.testing.expectEqualStrings("jev-1.16.0", r.model);
     try std.testing.expectEqual(@as(u32, 3), r.usage.output_tokens);
     try std.testing.expectApproxEqAbs(@as(f64, 0.9), r.noul("blocked").?, 1e-12);
     try std.testing.expectEqualStrings("1", try r.choice("pick", .init(&.{

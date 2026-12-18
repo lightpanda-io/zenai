@@ -204,7 +204,7 @@ pub const Usage = struct {
 
 /// Every slice here borrows the owning `Response`, which must outlive them.
 pub const AskResponse = struct {
-    /// The concrete model that answered, e.g. "jev-1.13.0".
+    /// The concrete model that answered, e.g. "jev-1.16.0".
     model: []const u8 = "",
     answers: Answers = .{},
     usage: Usage = .{},

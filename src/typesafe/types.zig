@@ -5,14 +5,16 @@
 //!   - `noul`   — the probability, in [0,1], that a proposition holds.
 //!   - `choice` — one option from a labelled set, with per-option probabilities.
 //!   - `score`  — a continuous position on an ordered 2–10 level scale.
+//!   - `box`    — normalized bounding-box edges locating a target in an image.
 
 const std = @import("std");
 const jsonutil = @import("../json.zig");
 
 const StringMap = jsonutil.StringMap;
 
-/// `Client.listModels` lists the concrete versions and other aliases.
-pub const default_model = "jev-latest";
+/// First LTSafe release (24-month guaranteed lifespan, 12-month deprecation
+/// notice). `Client.listModels` lists the aliases (`jev-latest`, `jev-preview`).
+pub const default_model = "jev-1.16.0";
 
 /// A field the API accepts as a string, an object, or an array — `state`,
 /// `instructions`, and every criteria description.
@@ -35,6 +37,46 @@ pub const Content = union(enum) {
         };
     }
 };
+
+/// Request body compression for `Client.ask`.
+pub const Compression = enum {
+    /// Send the JSON request body uncompressed.
+    none,
+    /// Compress JSON request bodies of at least `compression_min_bytes` (1 KiB)
+    /// with gzip (`Content-Encoding: gzip`).
+    gzip,
+};
+
+/// Minimum uncompressed payload size (1 KiB) before `.gzip` compresses a body.
+pub const compression_min_bytes: usize = 1024;
+
+// --- Assets (images) ---
+
+pub const ImageFormat = enum {
+    png,
+    jpg,
+    jpeg,
+};
+
+/// An image asset keyed by placeholder in `AskRequest.assets`. Place the
+/// placeholder key anywhere in `state`, `instructions`, or `criteria`.
+/// Requests with assets automatically send `TypeSafe-Danger-Zone-Images: true`.
+pub const Asset = struct {
+    type: []const u8 = "image",
+    format: ImageFormat,
+    data_base64: []const u8,
+
+    /// Base64-encode raw image bytes into `allocator`.
+    pub fn fromBytes(allocator: std.mem.Allocator, format: ImageFormat, bytes: []const u8) std.mem.Allocator.Error!Asset {
+        const enc = std.base64.standard.Encoder;
+        const buf = try allocator.alloc(u8, enc.calcSize(bytes.len));
+        return .{ .format = format, .data_base64 = enc.encode(buf, bytes) };
+    }
+};
+
+/// Placeholder string -> image asset.
+pub const Assets = StringMap(Asset);
+pub const AssetEntry = Assets.Entry;
 
 // --- Questions ---
 
@@ -66,12 +108,19 @@ pub const ScoreQuestion = struct {
     criteria: ScoreCriteria,
 };
 
+/// Locates what `instructions` describes in an image from `assets`.
+/// Requires Jev 1.14 or later; automatically sends `TypeSafe-Danger-Zone-Images: true`.
+pub const BoxQuestion = struct {
+    instructions: ?Content = null,
+};
+
 /// One question. Serializes flat: `{"type": <tag>, "instructions": …,
 /// "criteria": …}`.
 pub const Question = union(enum) {
     noul: NoulQuestion,
     choice: ChoiceQuestion,
     score: ScoreQuestion,
+    box: BoxQuestion,
 
     /// Honours `emit_null_optional_fields` the way std does for a plain struct.
     pub fn jsonStringify(self: Question, jw: *std.json.Stringify) !void {
@@ -105,6 +154,10 @@ pub const Question = union(enum) {
 
     pub fn scoreText(instructions: []const u8, criteria: ScoreCriteria) Question {
         return .{ .score = .{ .instructions = .{ .text = instructions }, .criteria = criteria } };
+    }
+
+    pub fn boxText(instructions: []const u8) Question {
+        return .{ .box = .{ .instructions = .{ .text = instructions } } };
     }
 };
 
@@ -153,7 +206,17 @@ pub fn enumChoices(
 }
 
 pub const AskOptions = struct {
-    model: []const u8 = default_model,
+    /// Null uses the client's `default_model`.
+    model: ?[]const u8 = null,
+    /// Image assets referenced by placeholder key in `state`, `instructions`,
+    /// or `criteria`. Non-empty assets send `TypeSafe-Danger-Zone-Images: true`.
+    assets: ?Assets = null,
+    /// Send `TypeSafe-Danger-Zone-Long-Context: true` to raise per-request and
+    /// per-question context limits to 262k tokens.
+    long_context: bool = false,
+    /// Override the client's request body compression for this call. Null
+    /// inherits `Client.InitOptions.compression`.
+    compression: ?Compression = null,
 };
 
 /// The request body `Client.ask` sends. Declaration order is wire order.
@@ -161,6 +224,7 @@ pub const AskRequest = struct {
     state: Content,
     model: []const u8 = default_model,
     questions: Questions,
+    assets: ?Assets = null,
 };
 
 // --- Answers ---
@@ -208,12 +272,27 @@ pub const ScoreAnswer = struct {
     }
 };
 
+/// Normalized box edges as fractions of image height/width in [0, 1].
+pub const BoxCoordinates = struct {
+    top: f64 = 0,
+    bottom: f64 = 0,
+    left: f64 = 0,
+    right: f64 = 0,
+};
+
+pub const BoxAnswer = struct {
+    box: BoxCoordinates = .{},
+    /// Null when the model does not provide confidence.
+    confidence: ?f64 = null,
+};
+
 /// One answer, discriminated by the wire's `"type"`. Every slice borrows the
 /// owning `Response`.
 pub const Answer = union(enum) {
     noul: NoulAnswer,
     choice: ChoiceAnswer,
     score: ScoreAnswer,
+    box: BoxAnswer,
 
     /// Every answer type's fields, so `"type"` may arrive in any position.
     const Wire = struct {
@@ -221,9 +300,10 @@ pub const Answer = union(enum) {
         noul: f64 = 0,
         choice: []const u8 = "",
         score: f64 = 0,
+        box: BoxCoordinates = .{},
         legend: Legend = .{},
         probabilities: Probabilities = .{},
-        confidence: f64 = 0,
+        confidence: ?f64 = null,
     };
 
     pub fn jsonParse(
@@ -236,7 +316,11 @@ pub const Answer = union(enum) {
             inline else => |tag| {
                 const Payload = @FieldType(Answer, @tagName(tag));
                 var payload: Payload = .{};
-                inline for (@typeInfo(Payload).@"struct".field_names) |name| @field(payload, name) = @field(w, name);
+                inline for (@typeInfo(Payload).@"struct".field_names) |name| {
+                    const F = @FieldType(Payload, name);
+                    const W = @FieldType(Wire, name);
+                    @field(payload, name) = if (W == ?F) @field(w, name) orelse 0 else @field(w, name);
+                }
                 return @unionInit(Answer, @tagName(tag), payload);
             },
         }
@@ -250,10 +334,19 @@ pub const Answer = union(enum) {
         };
     }
 
-    /// `noul` answers carry no confidence.
+    /// The `box` coordinates, or null for another answer type.
+    pub fn boxValue(self: Answer) ?BoxCoordinates {
+        return switch (self) {
+            .box => |a| a.box,
+            else => null,
+        };
+    }
+
+    /// `noul` answers carry no confidence; `box` confidence may be null.
     pub fn confidence(self: Answer) ?f64 {
         return switch (self) {
             .noul => null,
+            .box => |a| a.confidence,
             inline .choice, .score => |a| a.confidence,
         };
     }
@@ -261,7 +354,7 @@ pub const Answer = union(enum) {
     /// Probability assigned to one option id (`choice`) or level index (`score`).
     pub fn probability(self: Answer, key: []const u8) ?f64 {
         return switch (self) {
-            .noul => null,
+            .noul, .box => null,
             inline .choice, .score => |a| a.probabilities.get(key),
         };
     }
@@ -277,7 +370,7 @@ pub const Usage = struct {
 
 /// Every slice here borrows the owning `Response`, which must outlive them.
 pub const AskResponse = struct {
-    /// The concrete model that answered, e.g. "jev-1.13.0".
+    /// The concrete model that answered, e.g. "jev-1.16.0".
     model: []const u8 = "",
     answers: Answers = .{},
     usage: Usage = .{},
@@ -317,6 +410,11 @@ pub const AskResponse = struct {
         return (self.answer(id) orelse return null).noulValue();
     }
 
+    /// Null when unanswered or not a `box`.
+    pub fn box(self: AskResponse, id: []const u8) ?BoxCoordinates {
+        return (self.answer(id) orelse return null).boxValue();
+    }
+
     /// Null when unanswered or a `noul`.
     pub fn confidence(self: AskResponse, id: []const u8) ?f64 {
         return (self.answer(id) orelse return null).confidence();
@@ -334,7 +432,7 @@ pub const AskResponse = struct {
 };
 
 pub const Model = struct {
-    /// Model id or alias, e.g. "jev-1.13.0", "jev-latest".
+    /// Model id or alias, e.g. "jev-1.16.0", "jev-latest".
     name: []const u8 = "",
     description: ?[]const u8 = null,
     /// ISO 8601 date.
@@ -404,7 +502,7 @@ fn expectJson(value: anytype, expected: []const u8) !void {
 test "AskResponse parses a System One fixture" {
     const fixture =
         \\{
-        \\  "model": "jev-1.13.0",
+        \\  "model": "jev-1.16.0",
         \\  "request_id": "req_01HZXV",
         \\  "answers": {
         \\    "is_complaint": {"type": "noul", "noul": 0.95},
@@ -417,7 +515,7 @@ test "AskResponse parses a System One fixture" {
     const parsed = try std.json.parseFromSlice(AskResponse, std.testing.allocator, fixture, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
-    try std.testing.expectEqualStrings("jev-1.13.0", parsed.value.model);
+    try std.testing.expectEqualStrings("jev-1.16.0", parsed.value.model);
     try std.testing.expectEqual(@as(u32, 296), parsed.value.usage.input_tokens);
 
     const complaint = parsed.value.answer("is_complaint").?;
@@ -460,7 +558,7 @@ test "AskRequest stringifies the System One request body" {
     };
 
     try expectJson(request,
-        \\{"state":"The pizza arrived cold.","model":"jev-latest","questions":{"is_complaint":{"type":"noul","instructions":"Is the customer complaining?"},"topic":{"type":"choice","instructions":"What is this about?","criteria":{"billing":null,"delivery":"Anything about shipping"}},"anger":{"type":"score","instructions":"How angry?","criteria":["Calm","Furious"]}}}
+        \\{"state":"The pizza arrived cold.","model":"jev-1.16.0","questions":{"is_complaint":{"type":"noul","instructions":"Is the customer complaining?"},"topic":{"type":"choice","instructions":"What is this about?","criteria":{"billing":null,"delivery":"Anything about shipping"}},"anger":{"type":"score","instructions":"How angry?","criteria":["Calm","Furious"]}}}
     );
 }
 
@@ -477,7 +575,7 @@ test "AskRequest passes a structured state through untouched" {
         }),
     };
     try expectJson(request,
-        \\{"state":{"ticket":{"id":7,"lines":["cold","late"]}},"model":"jev-latest","questions":{"complaint":{"type":"noul","instructions":"Is this a complaint?"}}}
+        \\{"state":{"ticket":{"id":7,"lines":["cold","late"]}},"model":"jev-1.16.0","questions":{"complaint":{"type":"noul","instructions":"Is this a complaint?"}}}
     );
 }
 
@@ -585,7 +683,7 @@ test "choices and choiceText build the README's question list" {
     };
 
     try expectJson(request,
-        \\{"state":"The pizza arrived cold.","model":"jev-latest","questions":{"is_complaint":{"type":"noul","instructions":"Is the customer complaining?"},"topic":{"type":"choice","instructions":"What is this message about?","criteria":{"billing":null,"delivery":null,"other":null}},"anger":{"type":"score","instructions":"How angry is the customer?","criteria":["Calm","Annoyed","Furious"]}}}
+        \\{"state":"The pizza arrived cold.","model":"jev-1.16.0","questions":{"is_complaint":{"type":"noul","instructions":"Is the customer complaining?"},"topic":{"type":"choice","instructions":"What is this message about?","criteria":{"billing":null,"delivery":null,"other":null}},"anger":{"type":"score","instructions":"How angry is the customer?","criteria":["Calm","Annoyed","Furious"]}}}
     );
 }
 
@@ -685,10 +783,10 @@ test "the answer accessors return null instead of unwrapping a missing answer" {
 }
 
 test "dupeModel outlives the response the model borrows" {
-    const response: AskResponse = .{ .model = "jev-1.13.0" };
+    const response: AskResponse = .{ .model = "jev-1.16.0" };
     const owned = try response.dupeModel(std.testing.allocator);
     defer std.testing.allocator.free(owned);
-    try std.testing.expectEqualStrings("jev-1.13.0", owned);
+    try std.testing.expectEqualStrings("jev-1.16.0", owned);
 }
 
 test "nearestLevel picks the legend entry closest to the score" {
@@ -705,4 +803,53 @@ test "nearestLevel picks the legend entry closest to the score" {
     try std.testing.expectEqualStrings("0", answer.nearestLevel().?.key);
     answer.legend = .{};
     try std.testing.expect(answer.nearestLevel() == null);
+}
+
+test "AskRequest stringifies image assets and box questions" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    const asset = try Asset.fromBytes(arena.allocator(), .png, "PNG");
+    const request: AskRequest = .{
+        .state = .{ .text = "photo" },
+        .questions = .init(&.{
+            .{ .key = "mug", .value = .boxText("the coffee mug") },
+            .{ .key = "any", .value = .{ .box = .{} } },
+        }),
+        .assets = .init(&.{
+            .{ .key = "photo", .value = asset },
+        }),
+    };
+
+    try expectJson(request,
+        \\{"state":"photo","model":"jev-1.16.0","questions":{"mug":{"type":"box","instructions":"the coffee mug"},"any":{"type":"box"}},"assets":{"photo":{"type":"image","format":"png","data_base64":"UE5H"}}}
+    );
+}
+
+test "AskResponse parses box answers with and without confidence" {
+    const fixture =
+        \\{
+        \\  "model": "jev-1.16.0",
+        \\  "answers": {
+        \\    "mug": {"type": "box", "box": {"top": 0.25, "bottom": 0.82, "left": 0.44, "right": 0.84}, "confidence": 0.92},
+        \\    "other": {"type": "box", "box": {"top": 0.1, "bottom": 0.2, "left": 0.3, "right": 0.4}, "confidence": null}
+        \\  },
+        \\  "usage": {"input_tokens": 290, "output_tokens": 21}
+        \\}
+    ;
+    const parsed = try std.json.parseFromSlice(AskResponse, std.testing.allocator, fixture, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    const mug = parsed.value.box("mug").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), mug.top, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.82), mug.bottom, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.44), mug.left, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.84), mug.right, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.92), parsed.value.confidence("mug").?, 1e-12);
+    try std.testing.expectEqual(@as(?f64, null), parsed.value.probability("mug", "top"));
+
+    const other = parsed.value.box("other").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.1), other.top, 1e-12);
+    try std.testing.expectEqual(@as(?f64, null), parsed.value.confidence("other"));
+    try std.testing.expectEqual(@as(?BoxCoordinates, null), parsed.value.box("absent"));
 }
