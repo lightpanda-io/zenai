@@ -13,6 +13,8 @@ pub const RetryPolicy = retry.RetryPolicy;
 const AskOptions = types.AskOptions;
 const AskRequest = types.AskRequest;
 const AskResponse = types.AskResponse;
+const Assets = types.Assets;
+const Compression = types.Compression;
 const Content = types.Content;
 const ListModelsResponse = types.ListModelsResponse;
 const Questions = types.Questions;
@@ -22,11 +24,16 @@ const Client = @This();
 transport: http.Transport,
 api_key: []const u8,
 base_url: []const u8,
+default_model: []const u8,
+compression: Compression,
 bearer: http.BearerAuth = .{},
 
 /// Vercel AI Gateway serves the same protocol at
 /// `https://ai-gateway.vercel.sh/typesafe`, with model `typesafe-ai/jev`.
 pub const default_base_url = "https://api.typesafe.ai";
+
+/// Endpoint that keeps processing in the US.
+pub const us_base_url = "https://api.us.typesafe.ai";
 
 /// The environment variable `envApiKey` reads.
 pub const env_var_name = "TYPESAFE_API_KEY";
@@ -42,8 +49,25 @@ pub fn envBaseUrl(environ: std.process.Environ) []const u8 {
     return env.get(environ, base_url_env_var_name) orelse default_base_url;
 }
 
+/// The environment variable `envDefaultModel` reads.
+pub const default_model_env_var_name = "TYPESAFE_DEFAULT_MODEL";
+
+pub fn envDefaultModel(environ: std.process.Environ) []const u8 {
+    return env.get(environ, default_model_env_var_name) orelse types.default_model;
+}
+
+/// Opt-in header sent automatically when a request carries image `assets` or a
+/// `box` question.
+pub const danger_zone_images_header = "TypeSafe-Danger-Zone-Images";
+
+/// Opt-in header sent automatically when `AskOptions.long_context` is true.
+pub const danger_zone_long_context_header = "TypeSafe-Danger-Zone-Long-Context";
+
 pub const InitOptions = struct {
     base_url: []const u8 = default_base_url,
+    /// Model used when `AskOptions.model` is null.
+    default_model: []const u8 = types.default_model,
+    compression: Compression = .none,
     retry_policy: RetryPolicy = .{},
     /// Per-attempt wall-clock bound on non-streaming requests, from an
     /// established connection to the end of the body (connect excluded);
@@ -60,8 +84,8 @@ pub const InitOptions = struct {
     capture_headers: []const []const u8 = &.{},
 };
 
-/// `api_key` and `options.base_url` are borrowed, not copied: they must
-/// outlive the client.
+/// `api_key`, `options.base_url`, and `options.default_model` are borrowed, not
+/// copied: they must outlive the client.
 pub fn init(io: std.Io, allocator: std.mem.Allocator, api_key: []const u8, options: InitOptions) Client {
     return .{
         .transport = .init(io, allocator, .{
@@ -74,6 +98,8 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, api_key: []const u8, optio
         }),
         .api_key = api_key,
         .base_url = options.base_url,
+        .default_model = options.default_model,
+        .compression = options.compression,
     };
 }
 
@@ -93,8 +119,8 @@ fn authHeader(self: *Client) std.mem.Allocator.Error![1]std.http.Header {
 /// Ask typed questions about `state`; each answer comes back under its
 /// question's id. Read a `choice` through `AskResponse.choice`, which validates it.
 ///
-/// 401 and 422 (malformed question, or state over 32k) surface as
-/// `error.ApiError` with the detail in `transport.last_error`.
+/// 400 (e.g. context limit exceeded), 401 and 422 (malformed question) surface
+/// as `error.ApiError` with the detail in `transport.last_error`.
 ///
 /// Caller owns the returned `Response` and must call `deinit()`; every string
 /// in the answers borrows it.
@@ -109,10 +135,36 @@ pub fn ask(
     const url = try self.transport.allocator.print("{s}/v1/systemone", .{self.base_url});
     defer self.transport.allocator.free(url);
 
-    const request: AskRequest = .{ .state = state, .model = options.model, .questions = questions };
-    const auth = try self.authHeader();
+    const assets: ?Assets = if (options.assets) |a| if (a.count() > 0) a else null else null;
+    const request: AskRequest = .{
+        .state = state,
+        .model = options.model orelse self.default_model,
+        .questions = questions,
+        .assets = assets,
+    };
 
-    return self.transport.postJson(url, &auth, request, AskResponse);
+    var header_buf: [3]std.http.Header = undefined;
+    var headers: std.ArrayList(std.http.Header) = .initBuffer(&header_buf);
+    headers.appendAssumeCapacity((try self.authHeader())[0]);
+    if (needsImagesHeader(assets, questions))
+        headers.appendAssumeCapacity(.{ .name = danger_zone_images_header, .value = "true" });
+    if (options.long_context)
+        headers.appendAssumeCapacity(.{ .name = danger_zone_long_context_header, .value = "true" });
+
+    const compression: http.Compression = switch (options.compression orelse self.compression) {
+        .none => .none,
+        .gzip => if (assets != null) .gzip_huffman else .gzip,
+    };
+    return self.transport.postJsonCompressed(url, headers.items, request, compression, AskResponse);
+}
+
+/// Empty `assets` must already be null.
+fn needsImagesHeader(assets: ?Assets, questions: Questions) bool {
+    if (assets != null) return true;
+    for (questions.entries) |entry| {
+        if (entry.value == .box) return true;
+    }
+    return false;
 }
 
 /// List the model names and aliases this key may send in `AskOptions.model`.
@@ -136,4 +188,18 @@ test "ask and listModels reject an empty api key" {
         .{},
     ));
     try std.testing.expectError(error.MissingApiKey, client.listModels());
+}
+
+test "needsImagesHeader detects assets and box questions" {
+    const plain: Questions = .init(&.{.{ .key = "q", .value = .noulText("yes?") }});
+    const with_box: Questions = .init(&.{.{ .key = "b", .value = .boxText("the mug") }});
+    const assets: Assets = .init(&.{.{ .key = "img", .value = .{ .format = .png, .data = "\x00" } }});
+
+    try std.testing.expect(!needsImagesHeader(null, plain));
+    try std.testing.expect(needsImagesHeader(assets, plain));
+    try std.testing.expect(needsImagesHeader(null, with_box));
+}
+
+test "envDefaultModel falls back to types.default_model when unset" {
+    try std.testing.expectEqualStrings(types.default_model, envDefaultModel(.empty));
 }

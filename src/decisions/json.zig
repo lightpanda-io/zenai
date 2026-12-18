@@ -391,7 +391,7 @@ test "decisions.json: formatAnswers shapes itself by what was asked" {
         \\["product", "catalog"]
     );
     const choice_answer: types.AskResponse = .{
-        .model = "jev-latest",
+        .model = "jev-1.16.0",
         .answers = .init(&.{.{ .key = category_key, .value = .{ .choice = .{
             .choice = "product",
             .probabilities = .init(&.{ .{ .key = "product", .value = 0.9 }, .{ .key = "catalog", .value = 0.1 } }),
@@ -404,7 +404,7 @@ test "decisions.json: formatAnswers shapes itself by what was asked" {
         \\{"isCaptcha": true, "unanswered": true}
     );
     const noul_answer: types.AskResponse = .{
-        .model = "jev-latest",
+        .model = "jev-1.16.0",
         .answers = .init(&.{.{ .key = "isCaptcha", .value = .{ .noul = .{ .noul = 0.25 } } }}),
     };
     // A question the model skipped is null, not a confident no.
@@ -421,7 +421,7 @@ test "decisions.json: formatAnswers names a score's levels" {
         \\{"depth": {"levels": ["shallow", "deep"]}}
     );
     const response: types.AskResponse = .{
-        .model = "jev-latest",
+        .model = "jev-1.16.0",
         .answers = .init(&.{.{ .key = "depth", .value = .{ .score = .{
             .score = 0.8,
             .legend = .init(&.{ .{ .key = "0", .value = .{ .text = "shallow" } }, .{ .key = "1", .value = .{ .text = "deep" } } }),

@@ -164,7 +164,12 @@ pub fn envCredentials(environ: std.process.Environ, provider_env_var_name: ?[]co
         };
     }
     const key = TypesafeClient.envApiKey(environ) orelse return error.MissingApiKey;
-    return .{ .provider = .typesafe, .api_key = key, .base_url = TypesafeClient.envBaseUrl(environ) };
+    return .{
+        .provider = .typesafe,
+        .api_key = key,
+        .base_url = TypesafeClient.envBaseUrl(environ),
+        .model = provider.envGet(environ, TypesafeClient.default_model_env_var_name),
+    };
 }
 
 /// The provider an ask would go to, or null when it would fail for want of a
@@ -205,9 +210,8 @@ pub fn ask(
 
     switch (taken.pooled.client) {
         .typesafe => |client| {
-            const model = requested orelse Provider.typesafe.defaultModel();
             const request = try typesafe_adapter.toTypesafe(arena, state, questions);
-            var response = client.ask(request.state, request.questions, .{ .model = model }) catch |err| {
+            var response = client.ask(request.state, request.questions, .{ .model = requested }) catch |err| {
                 if (err == error.ApiError) try failed(arena, &client.transport, failure);
                 return err;
             };
@@ -353,6 +357,10 @@ fn unknownProvider() std.process.Environ {
 
 fn geminiOnVertex() std.process.Environ {
     return fakeEnviron(&[_:null]?[*:0]const u8{ "GOOGLE_API_KEY=vertex-key", "GOOGLE_GENAI_USE_VERTEXAI=1", "DECISION_PROVIDER=gemini" });
+}
+
+fn firstKeyAndModel() std.process.Environ {
+    return fakeEnviron(&[_:null]?[*:0]const u8{ "TYPESAFE_API_KEY=first-key", "TYPESAFE_DEFAULT_MODEL=jev-preview" });
 }
 
 fn noKey() std.process.Environ {
@@ -523,4 +531,20 @@ test "decisions.Pool: the credentials' model is copied for the ask, and none lea
     // The model isn't the client's: the idle one is reused.
     try std.testing.expectEqual(first.pooled.client.typesafe, second.pooled.client.typesafe);
     pool.put(second.pooled);
+}
+
+test "decisions.Pool: TYPESAFE_DEFAULT_MODEL sets the default model from env" {
+    if (comptime !can_fake_environ) return error.SkipZigTest;
+
+    const creds = try envCredentials(firstKeyAndModel(), null);
+    try std.testing.expectEqualStrings("jev-preview", creds.model.?);
+
+    var pool: Pool = .init(std.testing.io, std.testing.allocator, firstKeyAndModel, .{});
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    const taken = try pool.take(arena.allocator());
+    defer pool.put(taken.pooled);
+    try std.testing.expectEqualStrings("jev-preview", taken.model.?);
 }

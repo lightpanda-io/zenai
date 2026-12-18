@@ -576,6 +576,7 @@ for (response.value.results) |r| {
 - `noul`: a probability
 - `choice`: a label, with per-option probabilities
 - `score`: a level on an ordered scale
+- `box`: normalized bounding-box edges locating a target in an image
 
 There is no free text and no tool calling. Set your API key ([get one here](https://typesafe.ai/)):
 
@@ -619,9 +620,10 @@ Jev ingests the state once and evaluates every question against it in parallel, 
 
 Things to know before relying on it:
 
-- **Limits.** One request carries up to 64k tokens, and the state plus the longest single question must fit in 32k. An overrun comes back as `error.ApiError` with a 422 in `client.transport.last_error`.
+- **Limits & compression.** One request carries up to 64k tokens, and the state plus the longest single question must fit in 32k (set `.long_context = true` on `AskOptions` to send `TypeSafe-Danger-Zone-Long-Context: true` and raise both to 262k). An overrun comes back as `error.ApiError` with a 400 in `client.transport.last_error`. Set `.compression = .gzip` on `InitOptions` or `AskOptions` to gzip request bodies of at least 1 KiB.
+- **Images & `box` questions.** Pass image assets in `AskOptions.assets` (e.g. `.{ .format = .png, .data = png_bytes }`) and reference their placeholder keys anywhere in `state`, `instructions`, or `criteria`, or ask `.boxText("…")` questions. `TypeSafe-Danger-Zone-Images: true` is added automatically.
 - **Validate choices.** `typesafe.validateChoice(answer, offered)` rejects an answer whose choice was never offered, whose probabilities don't cover exactly the offered set, or whose choice isn't the argmax. `response.choice(id, questions)` and `choiceEnum` run it for you.
-- **Model versions.** `response.model` is the concrete version that answered, not the alias you asked for, and aliases move without notice. It borrows the response; use `response.dupeModel(allocator)` to keep it. `client.listModels()` lists the versions behind `jev-latest` and `jev-preview`.
+- **Model versions & region.** Defaults to `jev-1.16.0` (LTSafe), overridable via `TYPESAFE_DEFAULT_MODEL` (`Client.envDefaultModel(environ)` / `InitOptions.default_model` / `AskOptions.model`). `response.model` is the concrete version that answered, not an alias you asked for, and aliases move without notice. It borrows the response; use `response.dupeModel(allocator)` to keep it. `client.listModels()` lists the aliases (`jev-latest`, `jev-preview`). Pass `base_url = zenai.typesafe.Client.us_base_url` (or `TYPESAFE_BASE_URL=https://api.us.typesafe.ai`) to restrict processing to the US.
 
 <details>
 <summary>Describing options and structured input</summary>

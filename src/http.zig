@@ -655,9 +655,33 @@ pub const Transport = struct {
     /// `fetchJson` for a JSON POST: encodes `body` with `encodeBody` and sets
     /// the content type.
     pub fn postJson(self: *Transport, url: []const u8, headers: []const std.http.Header, body: anytype, comptime T: type) FetchError!Response(T) {
+        return self.postJsonCompressed(url, headers, body, .none, T);
+    }
+
+    /// `postJson` that compresses a body of at least `compression_min_bytes`
+    /// and adds `Content-Encoding: gzip`, unless `compression` is `.none`.
+    pub fn postJsonCompressed(
+        self: *Transport,
+        url: []const u8,
+        headers: []const std.http.Header,
+        body: anytype,
+        compression: Compression,
+        comptime T: type,
+    ) FetchError!Response(T) {
         const payload = try encodeBody(self.allocator, body);
         defer self.allocator.free(payload);
+        if (compression == .none or payload.len < compression_min_bytes) return self.postPayload(url, headers, payload, T);
 
+        const gzipped = try gzipAlloc(self.allocator, payload, compression == .gzip_huffman);
+        defer self.allocator.free(gzipped);
+        const all_headers = try self.allocator.alloc(std.http.Header, headers.len + 1);
+        defer self.allocator.free(all_headers);
+        @memcpy(all_headers[0..headers.len], headers);
+        all_headers[headers.len] = .{ .name = "Content-Encoding", .value = "gzip" };
+        return self.postPayload(url, all_headers, gzipped, T);
+    }
+
+    fn postPayload(self: *Transport, url: []const u8, headers: []const std.http.Header, payload: []const u8, comptime T: type) FetchError!Response(T) {
         return self.fetchJson(.{
             .location = .{ .url = url },
             .method = .POST,
@@ -763,6 +787,68 @@ pub fn fetchInterruptible(
 ) std.http.Client.FetchError!std.http.Status {
     var hints: HeadHints = .{};
     return fetchCapturingHead(allocator, client, options, response_writer, interrupt, null, &hints);
+}
+
+/// Request body compression for `Transport.postJsonCompressed`.
+pub const Compression = enum {
+    none,
+    /// LZ77 at level 3: for text bodies.
+    gzip,
+    /// Huffman coding only: for bodies dominated by base64 or other
+    /// high-entropy data, where string matching costs time and finds nothing.
+    gzip_huffman,
+};
+
+/// Smallest JSON body that `.gzip` compresses.
+pub const compression_min_bytes: usize = 1024;
+
+/// Compress `data` into a newly-allocated gzip stream.
+fn gzipAlloc(allocator: std.mem.Allocator, data: []const u8, huffman_only: bool) std.mem.Allocator.Error![]u8 {
+    const flate = std.compress.flate;
+    var out: std.Io.Writer.Allocating = try .initCapacity(allocator, @max(64, data.len));
+    errdefer out.deinit();
+
+    const window = try allocator.alloc(u8, flate.max_window_len);
+    defer allocator.free(window);
+
+    // Writes into `out` fail only when it cannot grow.
+    if (huffman_only) {
+        var comp = flate.Compress.Huffman.init(&out.writer, window, .gzip) catch return error.OutOfMemory;
+        comp.writer.writeAll(data) catch return error.OutOfMemory;
+        comp.finish() catch return error.OutOfMemory;
+    } else {
+        const comp = try allocator.create(flate.Compress);
+        defer allocator.destroy(comp);
+        comp.* = flate.Compress.init(&out.writer, window, .gzip, .level_3) catch return error.OutOfMemory;
+        comp.writer.writeAll(data) catch return error.OutOfMemory;
+        comp.finish() catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice();
+}
+
+test "gzipAlloc produces a valid gzip stream that round-trips in both modes" {
+    const allocator = std.testing.allocator;
+    var input_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer input_buf.deinit();
+    for (0..64) |_| try input_buf.writer.writeAll("The pizza arrived cold and an hour late. ");
+    const input = input_buf.written();
+
+    for ([_]bool{ false, true }) |huffman_only| {
+        const compressed = try gzipAlloc(allocator, input, huffman_only);
+        defer allocator.free(compressed);
+
+        try std.testing.expect(compressed.len < input.len);
+        try std.testing.expectEqualSlices(u8, &.{ 0x1f, 0x8b }, compressed[0..2]);
+
+        var in: std.Io.Reader = .fixed(compressed);
+        var window: [std.compress.flate.max_window_len]u8 = undefined;
+        var decomp: std.compress.flate.Decompress = .init(&in, .gzip, &window);
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        _ = try decomp.reader.streamRemaining(&out.writer);
+
+        try std.testing.expectEqualStrings(input, out.written());
+    }
 }
 
 /// JSON-encode a request body the way every provider expects it: optional
