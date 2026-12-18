@@ -191,7 +191,7 @@ test "ask and listModels reject an empty api key" {
 test "needsImagesHeader detects assets and box questions" {
     const plain: Questions = .init(&.{.{ .key = "q", .value = .noulText("yes?") }});
     const with_box: Questions = .init(&.{.{ .key = "b", .value = .boxText("the mug") }});
-    const assets: Assets = .init(&.{.{ .key = "img", .value = .{ .format = .png, .data_base64 = "AA==" } }});
+    const assets: Assets = .init(&.{.{ .key = "img", .value = .{ .format = .png, .data = "\x00" } }});
 
     try std.testing.expect(!needsImagesHeader(null, plain));
     try std.testing.expect(needsImagesHeader(assets, plain));

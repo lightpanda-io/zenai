@@ -210,9 +210,8 @@ pub fn ask(
 
     switch (taken.pooled.client) {
         .typesafe => |client| {
-            const model = requested orelse Provider.typesafe.defaultModel();
             const request = try typesafe_adapter.toTypesafe(arena, state, questions);
-            var response = client.ask(request.state, request.questions, .{ .model = model }) catch |err| {
+            var response = client.ask(request.state, request.questions, .{ .model = requested }) catch |err| {
                 if (err == error.ApiError) try failed(arena, &client.transport, failure);
                 return err;
             };

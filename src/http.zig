@@ -802,7 +802,7 @@ pub const compression_min_bytes: usize = 1024;
 
 /// Compress `data` into a newly-allocated gzip stream.
 fn gzipAlloc(allocator: std.mem.Allocator, data: []const u8) std.mem.Allocator.Error![]u8 {
-    var out: std.Io.Writer.Allocating = try .initCapacity(allocator, @max(64, data.len / 2));
+    var out: std.Io.Writer.Allocating = try .initCapacity(allocator, @max(64, data.len));
     errdefer out.deinit();
 
     const window = try allocator.alloc(u8, std.compress.flate.max_window_len);

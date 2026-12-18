@@ -55,15 +55,24 @@ pub const ImageFormat = enum {
 /// placeholder key anywhere in `state`, `instructions`, or `criteria`.
 /// Requests with assets automatically send `TypeSafe-Danger-Zone-Images: true`.
 pub const Asset = struct {
-    type: []const u8 = "image",
     format: ImageFormat,
-    data_base64: []const u8,
+    /// Raw image bytes, borrowed. Base64-encoded straight into the request
+    /// body as `data_base64`, with no intermediate copy.
+    data: []const u8,
 
-    /// Base64-encode raw image bytes into `allocator`.
-    pub fn fromBytes(allocator: std.mem.Allocator, format: ImageFormat, bytes: []const u8) std.mem.Allocator.Error!Asset {
-        const enc = std.base64.standard.Encoder;
-        const buf = try allocator.alloc(u8, enc.calcSize(bytes.len));
-        return .{ .format = format, .data_base64 = enc.encode(buf, bytes) };
+    pub fn jsonStringify(self: Asset, jw: *std.json.Stringify) !void {
+        try jw.beginObject();
+        try jw.objectField("type");
+        try jw.write("image");
+        try jw.objectField("format");
+        try jw.write(self.format);
+        try jw.objectField("data_base64");
+        try jw.beginWriteRaw();
+        try jw.writer.writeByte('"');
+        try std.base64.standard.Encoder.encodeWriter(jw.writer, self.data);
+        try jw.writer.writeByte('"');
+        jw.endWriteRaw();
+        try jw.endObject();
     }
 };
 
@@ -798,10 +807,7 @@ test "nearestLevel picks the legend entry closest to the score" {
 }
 
 test "AskRequest stringifies image assets and box questions" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-
-    const asset = try Asset.fromBytes(arena.allocator(), .png, "PNG");
+    const asset: Asset = .{ .format = .png, .data = "PNG" };
     const request: AskRequest = .{
         .state = .{ .text = "photo" },
         .questions = .init(&.{
