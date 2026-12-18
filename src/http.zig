@@ -790,14 +790,9 @@ pub fn fetchInterruptible(
 }
 
 /// Request body compression for `Transport.postJsonCompressed`.
-pub const Compression = enum {
-    /// Send the JSON request body uncompressed.
-    none,
-    /// Gzip bodies of at least `compression_min_bytes` (`Content-Encoding: gzip`).
-    gzip,
-};
+pub const Compression = enum { none, gzip };
 
-/// Smallest JSON body (1 KiB) that `.gzip` compresses.
+/// Smallest JSON body that `.gzip` compresses.
 pub const compression_min_bytes: usize = 1024;
 
 /// Compress `data` into a newly-allocated gzip stream.

@@ -13,8 +13,8 @@ const http = @import("../http.zig");
 
 const StringMap = jsonutil.StringMap;
 
-/// First LTSafe release (24-month guaranteed lifespan, 12-month deprecation
-/// notice). `Client.listModels` lists the aliases (`jev-latest`, `jev-preview`).
+/// The first LTSafe release. `Client.listModels` lists the aliases
+/// (`jev-latest`, `jev-preview`).
 pub const default_model = "jev-1.16.0";
 
 /// A field the API accepts as a string, an object, or an array — `state`,
@@ -53,11 +53,9 @@ pub const ImageFormat = enum {
 
 /// An image asset keyed by placeholder in `AskRequest.assets`. Place the
 /// placeholder key anywhere in `state`, `instructions`, or `criteria`.
-/// Requests with assets automatically send `TypeSafe-Danger-Zone-Images: true`.
 pub const Asset = struct {
     format: ImageFormat,
-    /// Raw image bytes, borrowed. Base64-encoded straight into the request
-    /// body as `data_base64`, with no intermediate copy.
+    /// Raw image bytes, borrowed; sent base64-encoded as `data_base64`.
     data: []const u8,
 
     pub fn jsonStringify(self: Asset, jw: *std.json.Stringify) !void {
@@ -111,7 +109,7 @@ pub const ScoreQuestion = struct {
 };
 
 /// Locates what `instructions` describes in an image from `assets`.
-/// Requires Jev 1.14 or later; automatically sends `TypeSafe-Danger-Zone-Images: true`.
+/// Requires Jev 1.14 or later.
 pub const BoxQuestion = struct {
     instructions: ?Content = null,
 };
@@ -210,14 +208,12 @@ pub fn enumChoices(
 pub const AskOptions = struct {
     /// Null uses the client's `default_model`.
     model: ?[]const u8 = null,
-    /// Image assets referenced by placeholder key in `state`, `instructions`,
-    /// or `criteria`. Non-empty assets send `TypeSafe-Danger-Zone-Images: true`.
+    /// Image assets by placeholder key; see `Asset`.
     assets: ?Assets = null,
     /// Send `TypeSafe-Danger-Zone-Long-Context: true` to raise per-request and
     /// per-question context limits to 262k tokens.
     long_context: bool = false,
-    /// Override the client's request body compression for this call. Null
-    /// inherits `Client.InitOptions.compression`.
+    /// Null uses the client's `compression`.
     compression: ?Compression = null,
 };
 

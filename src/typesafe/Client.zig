@@ -32,7 +32,7 @@ bearer: http.BearerAuth = .{},
 /// `https://ai-gateway.vercel.sh/typesafe`, with model `typesafe-ai/jev`.
 pub const default_base_url = "https://api.typesafe.ai";
 
-/// Region-locked endpoint that guarantees US-only processing (1.1x token rate).
+/// Endpoint that keeps processing in the US.
 pub const us_base_url = "https://api.us.typesafe.ai";
 
 /// The environment variable `envApiKey` reads.
@@ -67,7 +67,6 @@ pub const InitOptions = struct {
     base_url: []const u8 = default_base_url,
     /// Model used when `AskOptions.model` is null.
     default_model: []const u8 = types.default_model,
-    /// Request body compression for `ask`.
     compression: Compression = .none,
     retry_policy: RetryPolicy = .{},
     /// Per-attempt wall-clock bound on non-streaming requests, from an
