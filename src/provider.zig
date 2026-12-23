@@ -1548,8 +1548,8 @@ test "openai_compatible: no static preset, env-gated key detection" {
 
 test "openai/openai_compatible: OPENAI_BASE_URL splits key detection" {
     // A synthetic environ can only be built from a PosixBlock
-    // slice, which does not exist on Windows; there getWindows
-    // reads the live PEB environment (see the envGet test above),
+    // slice, which does not exist on Windows; there envGet
+    // reads the live process environment (see the tests in env.zig),
     // so these POSIX-only assertions are comptime-skipped.
     if (comptime builtin.os.tag != .windows) {
         const with_url: std.process.Environ = .{ .block = .{ .slice = &[_:null]?[*:0]const u8{
